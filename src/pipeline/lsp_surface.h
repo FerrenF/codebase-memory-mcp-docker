@@ -15,8 +15,13 @@
  * events and unknown effects; other languages carry an explicit null.
  * Field order and array order are fixed by the writer, so byte equality of the
  * serialization is surface equality; the sha256 of these bytes is the
- * stored surface_sha. Rows written by a different codec version fail the
- * "v" check on load and route the run to a full rebuild.
+ * stored surface_sha. A def's declared-type identities ("ty", type_scope.h)
+ * are stored in the row but are not part of the hashed bytes nor of the
+ * Python comparison: they are not file content (see
+ * cbm_lsp_surface_identity_decline). A C++ file's opened namespaces ("cns") and
+ * include digest ("inc") are stored unhashed too: they matter only to the files
+ * that include it. Rows written by a different codec
+ * version fail the "v" check on load and route the run to a full rebuild.
  */
 #ifndef CBM_PIPELINE_LSP_SURFACE_H
 #define CBM_PIPELINE_LSP_SURFACE_H
@@ -57,6 +62,29 @@ typedef struct {
 int cbm_lsp_surface_python_namespace_from_json(CBMArena *arena, const char *json,
                                                cbm_lsp_python_namespace_t *out);
 
+/* A stored file's scope facts (the "is" key, see lsp_surface.c). Events keep
+ * their kind and flags; pos is the stored rank (source order, equal positions
+ * equal); a DEF's index is into defs (name, qualified_name), an INCLUDE's
+ * into modules (module paths). QREF events are not stored. */
+typedef struct {
+    CBMScopeEvent *events;
+    int event_count;
+    CBMDefinition *defs;
+    int def_count;
+    const char **modules;
+    int module_count;
+} cbm_lsp_scope_facts_t;
+
+/* Returns 1 with the row's facts copied into `arena`, 0 for a row without
+ * "is" (a language without a scope row, or a row an older binary wrote), -1
+ * for a malformed row or another "is" version. */
+int cbm_lsp_surface_scope_from_json(CBMArena *arena, const char *json, cbm_lsp_scope_facts_t *out);
+
+/* The C++ namespaces a stored row's file opens (its "cns" key,
+ * CBMFileResult.cpp_namespaces), pointing into the row and ended by a '"', or
+ * NULL. Reads the row's head only, never the whole JSON. */
+const char *cbm_lsp_surface_cpp_namespaces(const char *defs_json);
+
 /* Conservative namespace admission for incremental planning. Both rows must
  * have a current, valid fact envelope before any equality shortcut is used.
  * Returns -1 for invalid/incomplete metadata, 0 when both rows are non-Python
@@ -67,6 +95,64 @@ int cbm_lsp_surface_python_namespace_from_json(CBMArena *arena, const char *json
  * includes definition properties until a narrower dependency closure is proven.
  */
 int cbm_lsp_surface_python_change(const char *old_json, const char *new_json);
+
+/* Whether two surface rows' values under `key` differ: "vb", the VB.NET
+ * declared-type payload (Field and Property return types, <Extension()>
+ * receiver types — review #3402), "grpc", the gRPC services Go code is
+ * generated for or serves, or "pkg", the package a .proto or Groovy file
+ * declares. Returns 1 when they differ or exactly one row carries the key,
+ * 0 when both are absent or equal, -1 when either row is unreadable. */
+int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, const char *key);
+
+/* Whether two rows of one JS/TS file declare the same, though their hashes
+ * differ: the closure plan reads a changed file alone, where the types that come
+ * from other files have no resolved name, so after an edit of a body or a comment
+ * its row is not the stored one. False for every other language, and when a row
+ * cannot be read. */
+bool cbm_lsp_surface_same_declarations(const char *old_json, const char *new_json);
+
+/* Why a repair cannot follow a change of a Go interface, or NULL when it can. A
+ * call of a method an interface has from one it embeds ends at the declaration
+ * there; its file need not have an edge to the file that changed. So a repair
+ * would miss such a call when the interface embeds other types now, and when a
+ * method goes that an interface has from a second embedded one too: until then the
+ * call had two declarations, and now it has one. An interface that nothing embeds
+ * keeps the repair, as every call of its own methods is an edge to its file.
+ * `stored` are the previous generation's rows. */
+const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const char *new_json,
+                                                 const cbm_lsp_surface_row_t *stored,
+                                                 int stored_count);
+
+/* Why a repair cannot follow a change of a Go struct's fields that hold an HTTP
+ * handler, or NULL when it can. A gorilla/mux route in any file is given the one
+ * handler field of its name (go_handler_field), and its file need not have an
+ * edge to the struct's. So the answer changes elsewhere when a field becomes a
+ * handler's by its type, and when one of several of a name goes. A project that
+ * does not import gorilla/mux keeps the repair. */
+const char *cbm_lsp_surface_go_handler_field_decline(const char *old_json, const char *new_json,
+                                                     const cbm_lsp_surface_row_t *stored,
+                                                     int stored_count);
+
+/* Whether a closure repair keeps every stored declared-type identity valid.
+ * An identity depends on the writing file's own content, which the surface
+ * hash covers, and on which project definitions are types of the label its
+ * language row allows; a repair cannot recompute the second for files it does
+ * not re-extract, so the planner declines when it changes:
+ *   - "declared_types_changed": a changed file now has a type definition (a
+ *     QN of a type label of its language's row) it did not have;
+ *   - "identity_target_changed": a type definition some stored identity names
+ *     left a changed or deleted file, or its definition changed (an alias
+ *     that became a defined type, another label, other fields or embedded
+ *     types): the files resolving through that identity are not the type's
+ *     dependents in the graph.
+ * old_rows/new_rows: the stored and the fresh row of each changed file whose
+ * surface changed (new NULL for a deleted file); stored: the whole previous
+ * generation. Returns NULL when the repair keeps them, else the reason. *work
+ * (may be NULL) counts the defs and identity entries examined. */
+const char *cbm_lsp_surface_identity_decline(const char *const *old_rows,
+                                             const char *const *new_rows, int changed_count,
+                                             const cbm_lsp_surface_row_t *stored, int stored_count,
+                                             uint64_t *work);
 
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
 /* Bracket each file callback, including skipped/error rows. Install only with

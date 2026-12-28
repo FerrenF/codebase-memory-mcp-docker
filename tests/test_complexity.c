@@ -50,11 +50,15 @@
 #include "cbm.h"
 #include "discover/discover.h"
 #include "lang_specs.h"
+#include "lsp/lsp_name_rows.h"
+#include "lsp/lsp_work.h"
 #include "lsp/py_lsp.h"
 #include "tree_sitter/api.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
+#include "resolve_stats.h"
+#include "spawn_patterns.h"
 #include "store/store.h"
 #include "yyjson/yyjson.h"
 
@@ -98,6 +102,17 @@ enum {
     CX_PYEXT_FILES_PER_MOD = 20,
     CX_PYEXT_DEFS_PER_FILE = 120,
     CX_PYEXT_PROBES_PER_FILE = 3,
+    /* One shared TS barrel: per k, this many star-exported modules and as
+     * many importers (each imports a different name through the barrel). */
+    CX_TSBARREL_MODULES_PER_K = 20,
+    /* A chain of TS barrels: per k, this many levels, one importer each. */
+    CX_TSCHAIN_LEVELS_PER_K = 10,
+    /* One TS module that many barrels star-export: per k, this many barrels
+     * and this many functions in the module. */
+    CX_TSSTAR_BARRELS_PER_K = 20,
+    CX_TSSTAR_DEFS_PER_K = 40,
+    /* TS barrels with a barrel of their own: per k, this many, one name each. */
+    CX_TSNEST_PER_K = 20,
 };
 
 /* Linear growth bounds for a 2x input doubling. Fixed structural overhead
@@ -380,6 +395,170 @@ static int cx_build_pyext(const char *root, int k) {
     return 0;
 }
 
+/* Corpus shape #3 — one shared TypeScript barrel. lib/index.ts star-exports
+ * every module, and every importer imports its own name through the barrel:
+ * the barrel grows with k, and so do its importers. Answering each importer
+ * by scanning the barrel's star lines is importers x barrel size (~4 per
+ * doubling); the per-pass barrel registry answers each (barrel, name) once
+ * from a per-barrel index, so its work stays linear. */
+static int cx_build_tsbarrel(const char *root, int k) {
+    char dir[1024];
+    char path[1200];
+    int n = snprintf(dir, sizeof(dir), "%s/tsbarrel/lib", root);
+    if (n < 0 || (size_t)n >= sizeof(dir) || th_mkdir_p(dir) != 0)
+        return -1;
+    int modules = k * CX_TSBARREL_MODULES_PER_K;
+    n = snprintf(path, sizeof(path), "%s/index.ts", dir);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return -1;
+    FILE *barrel = fopen(path, "w");
+    if (!barrel)
+        return -1;
+    bool written = true;
+    for (int j = 0; written && j < modules; j++)
+        written = fprintf(barrel, "export * from './m%d';\n", j) >= 0;
+    if (fclose(barrel) != 0 || !written)
+        return -1;
+    for (int j = 0; j < modules; j++) {
+        n = snprintf(path, sizeof(path), "%s/m%d.ts", dir, j);
+        if (n < 0 || (size_t)n >= sizeof(path))
+            return -1;
+        FILE *f = fopen(path, "w");
+        if (!f)
+            return -1;
+        written =
+            fprintf(f, "export function barrelFn%d(): number {\n  return %d;\n}\n", j, j) >= 0;
+        if (fclose(f) != 0 || !written)
+            return -1;
+        n = snprintf(path, sizeof(path), "%s/tsbarrel/u%d.ts", root, j);
+        if (n < 0 || (size_t)n >= sizeof(path))
+            return -1;
+        f = fopen(path, "w");
+        if (!f)
+            return -1;
+        written = fprintf(f,
+                          "import { barrelFn%d } from './lib';\n"
+                          "export function useBarrel%d(): number {\n  return barrelFn%d();\n}\n",
+                          j, j, j) >= 0;
+        if (fclose(f) != 0 || !written)
+            return -1;
+    }
+    return 0;
+}
+
+/* Corpus shape #4: a chain of TypeScript barrels entered at every level.
+ * tschain/l0/index.ts star-exports base.ts, each tschain/lI/index.ts
+ * star-exports the level below, and one importer per level imports baseFn
+ * from its own level. Each importer's search passes every level below its
+ * own: answering every importer by its own walk is levels x levels / 2 (~4
+ * per doubling); the barrel registry answers each (barrel, name) state once
+ * per pass, so the chain is walked once and the work stays linear. */
+static int cx_build_tschain(const char *root, int k) {
+    int levels = k * CX_TSCHAIN_LEVELS_PER_K;
+    if (th_write_file(TH_PATH(root, "tschain/l0/base.ts"),
+                      "export function baseFn(): number {\n  return 0;\n}\n") != 0)
+        return -1;
+    for (int i = 0; i < levels; i++) {
+        char rel[128];
+        char body[256];
+        int n = snprintf(rel, sizeof(rel), "tschain/l%d/index.ts", i);
+        int b = i == 0 ? snprintf(body, sizeof(body), "export * from './base';\n")
+                       : snprintf(body, sizeof(body), "export * from '../l%d';\n", i - 1);
+        if (n < 0 || (size_t)n >= sizeof(rel) || b < 0 || (size_t)b >= sizeof(body) ||
+            th_write_file(TH_PATH(root, rel), body) != 0)
+            return -1;
+        n = snprintf(rel, sizeof(rel), "tschain/u%d.ts", i);
+        b = snprintf(body, sizeof(body),
+                     "import { baseFn } from './l%d';\n"
+                     "export function useChain%d(): number {\n  return baseFn();\n}\n",
+                     i, i);
+        if (n < 0 || (size_t)n >= sizeof(rel) || b < 0 || (size_t)b >= sizeof(body) ||
+            th_write_file(TH_PATH(root, rel), body) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Corpus shape #5: many TypeScript barrels over one module. tsstar/big.ts
+ * defines functions, each tsstar/bI.ts is `export * from './big'`, the index
+ * star-exports every bI, and one importer takes one function through it. A copy
+ * of the module's definitions per barrel is definitions x barrels (~4 per
+ * doubling); looked up by name they cost each barrel one step. */
+static int cx_build_tsstar(const char *root, int k) {
+    char path[1200];
+    if (th_write_file(TH_PATH(root, "tsstar/app.ts"),
+                      "import { starredFn0 } from './index';\n"
+                      "export function useStarred0(): number {\n  return starredFn0();\n}\n") != 0)
+        return -1;
+    int n = snprintf(path, sizeof(path), "%s/tsstar/big.ts", root);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return -1;
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return -1;
+    bool written = true;
+    for (int j = 0; written && j < k * CX_TSSTAR_DEFS_PER_K; j++)
+        written =
+            fprintf(f, "export function starredFn%d(): number {\n  return %d;\n}\n", j, j) >= 0;
+    if (fclose(f) != 0 || !written)
+        return -1;
+    n = snprintf(path, sizeof(path), "%s/tsstar/index.ts", root);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return -1;
+    f = fopen(path, "w");
+    if (!f)
+        return -1;
+    for (int i = 0; written && i < k * CX_TSSTAR_BARRELS_PER_K; i++) {
+        char rel[64];
+        snprintf(rel, sizeof(rel), "tsstar/b%d.ts", i);
+        written = fprintf(f, "export * from './b%d';\n", i) >= 0 &&
+                  th_write_file(TH_PATH(root, rel), "export * from './big';\n") == 0;
+    }
+    return fclose(f) == 0 && written ? 0 : -1;
+}
+
+/* Corpus shape #6: nested TypeScript barrels times names, both growing with k.
+ * tsnest/index.ts star-exports every oI/index.ts, that one ../iI, and iI/index.ts
+ * its impl.ts, which defines nestedFnI; app.ts imports all the names. A name is in
+ * one of the nested barrels: something kept or asked for per name and barrel is
+ * ~4 per doubling. */
+static int cx_build_tsnest(const char *root, int k) {
+    const int barrels = k * CX_TSNEST_PER_K;
+    char path[1200];
+    int n = snprintf(path, sizeof(path), "%s/tsnest/index.ts", root);
+    if (n < 0 || (size_t)n >= sizeof(path) ||
+        th_write_file(TH_PATH(root, "tsnest/index.ts"), "") != 0 ||
+        th_write_file(TH_PATH(root, "tsnest/app.ts"), "") != 0)
+        return -1;
+    FILE *index = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/tsnest/app.ts", root);
+    FILE *app = fopen(path, "w");
+    bool written = index && app;
+    for (int i = 0; written && i < barrels; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "tsnest/o%d/index.ts", i);
+        snprintf(body, sizeof(body), "export * from '../i%d';\n", i);
+        written = th_write_file(TH_PATH(root, rel), body) == 0;
+        snprintf(rel, sizeof(rel), "tsnest/i%d/index.ts", i);
+        written = written && th_write_file(TH_PATH(root, rel), "export * from './impl';\n") == 0;
+        snprintf(rel, sizeof(rel), "tsnest/i%d/impl.ts", i);
+        snprintf(body, sizeof(body), "export function nestedFn%d(): number {\n  return %d;\n}\n", i,
+                 i);
+        written = written && th_write_file(TH_PATH(root, rel), body) == 0 &&
+                  fprintf(index, "export * from './o%d';\n", i) >= 0 &&
+                  fprintf(app,
+                          "import { nestedFn%d } from './index';\n"
+                          "export function useNested%d(): number {\n  return nestedFn%d();\n}\n",
+                          i, i, i) >= 0;
+    }
+    if (index && fclose(index) != 0)
+        written = false;
+    if (app && fclose(app) != 0)
+        written = false;
+    return written ? 0 : -1;
+}
+
 /* ── Metrics ─────────────────────────────────────────────────────────── */
 
 /* Per-pass timing capture: a TEE log sink parses `pass.timing` lines during a
@@ -440,6 +619,8 @@ typedef struct {
     int edges;
     int lang_nodes[CX_TEMPLATE_COUNT];
     int lang_edges[CX_TEMPLATE_COUNT];
+    int swift_extension_calls;
+    int swift_foreign_extension_calls;
     CxPassMs passes[CX_MAX_PASSES];
     int pass_count;
     uint64_t perfile_defs; /* Σ defs registered by per-file/overlay registry builds */
@@ -471,9 +652,81 @@ typedef struct {
     int pyrange_classes;
     int pyrange_peer_classes;
     int pyrange_controls;
+    uint64_t barrel_requests; /* (barrel, name) requests answered */
+    uint64_t barrel_steps;    /* barrel walk work: states, index entries, edges */
+    int tsbarrel_calls;       /* importer calls bound to the defining module */
+    int tschain_calls;        /* chain importer calls bound to the bottom level */
+    int tsstar_calls;         /* the importer's call bound to the starred module */
+    int tsnest_calls;         /* the call of the last nested barrel's name bound */
     int errors;
     double wall_s;
 } CxMetrics;
+
+/* Count the importer calls that bound to the defining module tsbarrel/lib/mJ.ts. */
+static bool cx_tsbarrel_population(cbm_store_t *store, const char *project, CxMetrics *out) {
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    if (cbm_store_find_nodes_by_label(store, project, "Function", &nodes, &count) != CBM_STORE_OK)
+        return false;
+    for (int i = 0; i < count; i++) {
+        const cbm_node_t *caller = &nodes[i];
+        int j = -1;
+        if (!caller->name || sscanf(caller->name, "useBarrel%d", &j) != 1 || j < 0)
+            continue;
+        char want_name[64];
+        char want_path[96];
+        snprintf(want_name, sizeof(want_name), "barrelFn%d", j);
+        snprintf(want_path, sizeof(want_path), "tsbarrel/lib/m%d.ts", j);
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source_type(store, caller->id, "CALLS", &edges, &edge_count) !=
+            CBM_STORE_OK)
+            continue;
+        for (int e = 0; e < edge_count; e++) {
+            cbm_node_t target = {0};
+            if (cbm_store_find_node_by_id(store, edges[e].target_id, &target) == CBM_STORE_OK &&
+                target.name && target.file_path && strcmp(target.name, want_name) == 0 &&
+                strcmp(target.file_path, want_path) == 0)
+                out->tsbarrel_calls++;
+            cbm_node_free_fields(&target);
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    cbm_store_free_nodes(nodes, count);
+    return true;
+}
+
+/* Count the calls of the functions `caller_name` ("useChain%d") that bound to
+ * `name` in the file `path`. */
+static bool cx_calls_to(cbm_store_t *store, const char *project, const char *caller_name,
+                        const char *name, const char *path, int *out) {
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    if (cbm_store_find_nodes_by_label(store, project, "Function", &nodes, &count) != CBM_STORE_OK)
+        return false;
+    for (int i = 0; i < count; i++) {
+        const cbm_node_t *caller = &nodes[i];
+        int j = -1;
+        if (!caller->name || sscanf(caller->name, caller_name, &j) != 1 || j < 0)
+            continue;
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source_type(store, caller->id, "CALLS", &edges, &edge_count) !=
+            CBM_STORE_OK)
+            continue;
+        for (int e = 0; e < edge_count; e++) {
+            cbm_node_t target = {0};
+            if (cbm_store_find_node_by_id(store, edges[e].target_id, &target) == CBM_STORE_OK &&
+                target.name && target.file_path && strcmp(target.name, name) == 0 &&
+                strcmp(target.file_path, path) == 0)
+                (*out)++;
+            cbm_node_free_fields(&target);
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    cbm_store_free_nodes(nodes, count);
+    return true;
+}
 
 /* Count the intended corpus, then prove each use() kept its exact local LSP
  * call. Query errors are failures, never indistinguishable from zero rows. */
@@ -705,8 +958,52 @@ static double cx_now_s(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-static int cx_run(const char *root, const char *db_path, CxMetrics *out, bool pyext, bool pyrange) {
+/* Positive extension edges keep the scaling guard from passing by dropping calls. */
+static bool cx_swift_extension_population(cbm_store_t *store, const char *project, CxMetrics *out) {
+    cbm_node_t *callers = NULL;
+    int count = 0;
+    if (cbm_store_find_nodes_by_name(store, project, "extensionCaller", &callers, &count) !=
+        CBM_STORE_OK)
+        return false;
+    bool ok = true;
+    for (int i = 0; i < count; i++) {
+        const cbm_node_t *caller = &callers[i];
+        if (!caller->file_path || strncmp(caller->file_path, "fx_Swift/", 9) != 0)
+            continue;
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source_type(store, caller->id, "CALLS", &edges, &edge_count) !=
+            CBM_STORE_OK) {
+            ok = false;
+            continue;
+        }
+        const char *slash = strrchr(caller->file_path, '/');
+        size_t directory = slash ? (size_t)(slash - caller->file_path + 1) : 0;
+        for (int j = 0; j < edge_count; j++) {
+            cbm_node_t target = {0};
+            if (cbm_store_find_node_by_id(store, edges[j].target_id, &target) != CBM_STORE_OK) {
+                ok = false;
+                continue;
+            }
+            if (target.file_path && strstr(target.file_path, "/Extensions.swift")) {
+                out->swift_extension_calls++;
+                if (strncmp(caller->file_path, target.file_path, directory) != 0)
+                    out->swift_foreign_extension_calls++;
+            }
+            cbm_node_free_fields(&target);
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    cbm_store_free_nodes(callers, count);
+    return ok;
+}
+
+static int cx_run(const char *root, const char *db_path, CxMetrics *out, bool pyext, bool pyrange,
+                  bool tsbarrel, bool tschain, bool tsstar, bool tsnest) {
     memset(out, 0, sizeof(*out));
+    uint64_t br0;
+    uint64_t bs0;
+    cbm_pxc_ts_barrel_stats(&br0, &bs0);
 
     uint64_t d0;
     uint64_t b0;
@@ -774,6 +1071,11 @@ static int cx_run(const char *root, const char *db_path, CxMetrics *out, bool py
     out->tf_candidates = atomic_load_explicit(&g_tf_candidates, memory_order_relaxed) - fc0;
     out->dk_hub_edges = atomic_load_explicit(&g_dk_hub_edges, memory_order_relaxed) - dh0;
 
+    uint64_t br1;
+    uint64_t bs1;
+    cbm_pxc_ts_barrel_stats(&br1, &bs1);
+    out->barrel_requests = br1 - br0;
+    out->barrel_steps = bs1 - bs0;
     out->py_probes = atomic_load_explicit(&cbm_py_submodule_probes, memory_order_relaxed) - pp0;
     out->py_probe_visits =
         atomic_load_explicit(&cbm_py_submodule_probe_visits, memory_order_relaxed) - pv0;
@@ -800,8 +1102,16 @@ static int cx_run(const char *root, const char *db_path, CxMetrics *out, bool py
         atomic_load_explicit(&cbm_py_wildcard_invalidations, memory_order_relaxed) - pw0;
     out->py_wildcard_visits =
         atomic_load_explicit(&cbm_py_wildcard_invalidation_visits, memory_order_relaxed) - pwv0;
-    bool extra_ok = (!pyext || cx_pyext_population(s, project, out)) &&
-                    (!pyrange || cx_pyrange_population(s, project, out));
+    bool extra_ok = cx_swift_extension_population(s, project, out) &&
+                    (!pyext || cx_pyext_population(s, project, out)) &&
+                    (!pyrange || cx_pyrange_population(s, project, out)) &&
+                    (!tsbarrel || cx_tsbarrel_population(s, project, out)) &&
+                    (!tschain || cx_calls_to(s, project, "useChain%d", "baseFn",
+                                             "tschain/l0/base.ts", &out->tschain_calls)) &&
+                    (!tsstar || cx_calls_to(s, project, "useStarred%d", "starredFn0",
+                                            "tsstar/big.ts", &out->tsstar_calls)) &&
+                    (!tsnest || cx_calls_to(s, project, "useNested%d", "nestedFn7",
+                                            "tsnest/i7/impl.ts", &out->tsnest_calls));
     cbm_store_close(s);
     return extra_ok ? 0 : -1;
 }
@@ -845,8 +1155,13 @@ static int cx_measure(CxCorpusBuilder build, const char *prefix_a, const char *p
         bool paths = da >= 0 && (size_t)da < sizeof(db_a) && db >= 0 && (size_t)db < sizeof(db_b);
         bool pyext = build == cx_build_pyext;
         bool pyrange = build == cx_build_pyrange;
-        if (paths && cx_run(root_a, db_a, out_a, pyext, pyrange) == 0 &&
-            cx_run(root_b, db_b, out_b, pyext, pyrange) == 0) {
+        bool tsbarrel = build == cx_build_tsbarrel;
+        bool tschain = build == cx_build_tschain;
+        bool tsstar = build == cx_build_tsstar;
+        bool tsnest = build == cx_build_tsnest;
+        if (paths &&
+            cx_run(root_a, db_a, out_a, pyext, pyrange, tsbarrel, tschain, tsstar, tsnest) == 0 &&
+            cx_run(root_b, db_b, out_b, pyext, pyrange, tsbarrel, tschain, tsstar, tsnest) == 0) {
             rc = 0;
         }
     }
@@ -896,6 +1211,11 @@ TEST(complexity_replicated_modules_scale_linearly) {
            node_r, a->edges, b->edges, edge_r);
     ASSERT_TRUE(node_r >= CX_RATIO_LO && node_r <= CX_RATIO_HI);
     ASSERT_TRUE(edge_r >= CX_RATIO_LO && edge_r <= CX_RATIO_HI);
+
+    ASSERT_EQ(a->swift_extension_calls, CX_K_BASE * 2);
+    ASSERT_EQ(b->swift_extension_calls, CX_K_BASE * 4);
+    ASSERT_EQ(a->swift_foreign_extension_calls, 0);
+    ASSERT_EQ(b->swift_foreign_extension_calls, 0);
 
     /* Per-language linearity, from the same run pair (scoped by subtree). If
      * scoped counting returns 0 for the base run the scope semantics changed —
@@ -1047,6 +1367,111 @@ TEST(complexity_shared_package_growth_stays_linear) {
     ASSERT_GT((long long)a->perfile_defs, (long long)CX_MIN_BASE_WORK);
     double defs_r = cx_ratio((double)b->perfile_defs, (double)a->perfile_defs);
     ASSERT_TRUE(defs_r <= CX_RATIO_HI);
+    PASS();
+}
+
+/* One shared TS barrel that grows with k, imported through by importers that
+ * grow with k (shape #3). Every importer must bind to its defining module, and
+ * the barrel walk work must stay linear: answering each importer by scanning
+ * the barrel's star lines would be ~4 per doubling. */
+TEST(complexity_ts_shared_barrel_stays_linear) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    ASSERT_EQ(cx_measure(cx_build_tsbarrel, "cbm_cxbarrel_a", "cbm_cxbarrel_b", &a, &b), 0);
+    const int modules = CX_K_BASE * CX_TSBARREL_MODULES_PER_K;
+    /* both legs take the parallel driver (2 files per module + the barrel) */
+    ASSERT_GT(2 * modules + 1, 50);
+    printf("    barrel requests %llu -> %llu  steps %llu -> %llu  calls %d -> %d\n",
+           (unsigned long long)a.barrel_requests, (unsigned long long)b.barrel_requests,
+           (unsigned long long)a.barrel_steps, (unsigned long long)b.barrel_steps, a.tsbarrel_calls,
+           b.tsbarrel_calls);
+    /* Non-vacuous: every importer bound through the barrel, and the requests
+     * were really answered by the registry. */
+    ASSERT_EQ(a.tsbarrel_calls, modules);
+    ASSERT_EQ(b.tsbarrel_calls, modules * 2);
+    ASSERT_GTE(a.barrel_requests, (uint64_t)modules);
+    ASSERT_GT((long long)a.barrel_steps, (long long)CX_MIN_BASE_WORK);
+    double req_r = cx_ratio((double)b.barrel_requests, (double)a.barrel_requests);
+    double steps_r = cx_ratio((double)b.barrel_steps, (double)a.barrel_steps);
+    printf("    barrel requests ratio %.2f  steps ratio %.2f (linear ~2, importers x barrel ~4)\n",
+           req_r, steps_r);
+    ASSERT_TRUE(req_r >= CX_RATIO_LO && req_r <= CX_RATIO_HI);
+    ASSERT_TRUE(steps_r >= CX_RATIO_LO && steps_r <= CX_RATIO_HI);
+    PASS();
+}
+
+/* A chain of TS barrels that grows with k, entered at every level (shape
+ * #4). Every importer must bind to the definition at the bottom, and the walk
+ * work must stay linear: each importer walking the levels below its own would
+ * be ~4 per doubling. */
+TEST(complexity_ts_barrel_chain_stays_linear) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    ASSERT_EQ(cx_measure(cx_build_tschain, "cbm_cxchain_a", "cbm_cxchain_b", &a, &b), 0);
+    const int levels = CX_K_BASE * CX_TSCHAIN_LEVELS_PER_K;
+    /* both legs take the parallel driver (2 files per level + base.ts) */
+    ASSERT_GT(2 * levels + 1, 50);
+    printf("    chain requests %llu -> %llu  steps %llu -> %llu  calls %d -> %d\n",
+           (unsigned long long)a.barrel_requests, (unsigned long long)b.barrel_requests,
+           (unsigned long long)a.barrel_steps, (unsigned long long)b.barrel_steps, a.tschain_calls,
+           b.tschain_calls);
+    /* Non-vacuous: every importer bound through the whole chain below it, and
+     * the requests were really answered by the registry. */
+    ASSERT_EQ(a.tschain_calls, levels);
+    ASSERT_EQ(b.tschain_calls, levels * 2);
+    ASSERT_GTE(a.barrel_requests, (uint64_t)levels);
+    ASSERT_GT((long long)a.barrel_steps, (long long)CX_MIN_BASE_WORK);
+    double req_r = cx_ratio((double)b.barrel_requests, (double)a.barrel_requests);
+    double steps_r = cx_ratio((double)b.barrel_steps, (double)a.barrel_steps);
+    printf("    chain requests ratio %.2f  steps ratio %.2f (linear ~2, levels x levels ~4)\n",
+           req_r, steps_r);
+    ASSERT_TRUE(req_r >= CX_RATIO_LO && req_r <= CX_RATIO_HI);
+    ASSERT_TRUE(steps_r >= CX_RATIO_LO && steps_r <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Many TS barrels over one module, both growing with k (shape #5), and one
+ * import. The walk visits every barrel and looks one name up in each; a copy of
+ * the module's definitions per barrel would be ~4 per doubling. */
+TEST(complexity_ts_barrels_share_a_star_target) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    ASSERT_EQ(cx_measure(cx_build_tsstar, "cbm_cxstar_a", "cbm_cxstar_b", &a, &b), 0);
+    const int barrels = CX_K_BASE * CX_TSSTAR_BARRELS_PER_K;
+    ASSERT_GT(barrels, 50); /* both legs take the parallel driver */
+    double steps_r = cx_ratio((double)b.barrel_steps, (double)a.barrel_steps);
+    printf("    starred steps %llu -> %llu  ratio %.2f (linear ~2, definitions x barrels ~4)\n",
+           (unsigned long long)a.barrel_steps, (unsigned long long)b.barrel_steps, steps_r);
+    /* Non-vacuous: the call bound through every barrel, and each was visited. */
+    ASSERT_EQ(a.tsstar_calls, 1);
+    ASSERT_EQ(b.tsstar_calls, 1);
+    ASSERT_GTE(a.barrel_steps, (uint64_t)barrels);
+    ASSERT_TRUE(steps_r >= CX_RATIO_LO && steps_r <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Nested TS barrels times names, both growing with k (shape #6). Every name is
+ * asked of the index above all barrels, and only one of them has it: the work
+ * follows the names and the barrels, not their product. */
+TEST(complexity_ts_nested_barrels_times_names_stay_linear) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    ASSERT_EQ(cx_measure(cx_build_tsnest, "cbm_cxnest_a", "cbm_cxnest_b", &a, &b), 0);
+    const int names = CX_K_BASE * CX_TSNEST_PER_K;
+    ASSERT_GT(names, 50); /* both legs take the parallel driver */
+    double req_r = cx_ratio((double)b.barrel_requests, (double)a.barrel_requests);
+    double steps_r = cx_ratio((double)b.barrel_steps, (double)a.barrel_steps);
+    printf("    nested requests %llu -> %llu (%.2f)  steps %llu -> %llu (%.2f; linear ~2, names x "
+           "barrels ~4)\n",
+           (unsigned long long)a.barrel_requests, (unsigned long long)b.barrel_requests, req_r,
+           (unsigned long long)a.barrel_steps, (unsigned long long)b.barrel_steps, steps_r);
+    /* Non-vacuous: every name was asked for, and a call bound three barrels down. */
+    ASSERT_EQ(a.tsnest_calls, 1);
+    ASSERT_EQ(b.tsnest_calls, 1);
+    ASSERT_GTE(a.barrel_requests, (uint64_t)names);
+    ASSERT_GT((long long)a.barrel_steps, (long long)CX_MIN_BASE_WORK);
+    ASSERT_TRUE(req_r >= CX_RATIO_LO && req_r <= CX_RATIO_HI);
+    ASSERT_TRUE(steps_r >= CX_RATIO_LO && steps_r <= CX_RATIO_HI);
     PASS();
 }
 
@@ -1327,6 +1752,72 @@ TEST(complexity_rescript_error_recovery_lexing_is_linear) {
     PASS();
 }
 
+/* ── Attribute lines in the VB.NET XML-literal scanner ───────────────────
+ * The vendored vbnet grammar (not yet routed to any file) lexes a whole VB
+ * XML literal as one external token, and its scanner is offered a '<' where a
+ * declaration or member starts. In valid VB that '<' opens an attribute block
+ * (`<Serializable()> _`), never an XML literal, but the scanner read
+ * `<Serializable` as an element start and searched the rest of the file for a
+ * closing tag before giving up: O(rest of file) per attribute, O(n^2) per
+ * file, and generated proxies put an attribute on every member. A
+ * well-formed XML tag cannot contain '(' outside a quoted value, so the scan
+ * now fails there. Work is bytes pulled through the chunked TSInput above. */
+extern const TSLanguage *tree_sitter_vbnet(void);
+
+enum { CX_VB_ATTR_COPIES = 200 };
+
+static const char CX_VB_ATTR_CLASS[] = "<Serializable()> _\n"
+                                       "Public Class Item\n"
+                                       "    <System.Runtime.Serialization.DataMember()> _\n"
+                                       "    Public Property Id As Integer\n"
+                                       "    <Obsolete(\"use Id\")> _\n"
+                                       "    Public Function Key(x As Integer) As Integer\n"
+                                       "        Return x\n"
+                                       "    End Function\n"
+                                       "End Class\n"
+                                       "\n";
+
+/* Bytes pulled while parsing `copies` copies of CX_VB_ATTR_CLASS; 0 on failure
+ * or when the tree has an ERROR node (the work must be a clean parse's). */
+static uint64_t cx_vbnet_attr_lex_work(uint32_t copies) {
+    size_t unit = sizeof(CX_VB_ATTR_CLASS) - 1;
+    uint32_t len = (uint32_t)(unit * copies);
+    char *src = malloc(len);
+    TSParser *parser = ts_parser_new();
+    uint64_t work = 0;
+    if (src && parser && ts_parser_set_language(parser, tree_sitter_vbnet())) {
+        for (uint32_t i = 0; i < copies; i++) {
+            memcpy(src + (size_t)i * unit, CX_VB_ATTR_CLASS, unit);
+        }
+        CxLexInput in = {src, len, 0};
+        TSInput input = {&in, cx_lex_read, TSInputEncodingUTF8, NULL};
+        TSTree *tree = ts_parser_parse(parser, NULL, input);
+        if (tree) {
+            if (!ts_node_has_error(ts_tree_root_node(tree))) {
+                work = in.bytes_pulled;
+            }
+            ts_tree_delete(tree);
+        }
+    }
+    if (parser) {
+        ts_parser_delete(parser);
+    }
+    free(src);
+    return work;
+}
+
+TEST(complexity_vbnet_attribute_lexing_is_linear) {
+    uint64_t base = cx_vbnet_attr_lex_work(CX_VB_ATTR_COPIES);
+    uint64_t doubled = cx_vbnet_attr_lex_work(2 * CX_VB_ATTR_COPIES);
+    double r = cx_ratio((double)doubled, (double)base);
+    printf("    vbnet attributes: lexer bytes %llu -> %llu  ratio %.2f (linear ~2, quadratic ~4)\n",
+           (unsigned long long)base, (unsigned long long)doubled, r);
+    /* Non-vacuous: a clean parse that read the input at least once. */
+    ASSERT_GTE(base, (uint64_t)(sizeof(CX_VB_ATTR_CLASS) - 1) * CX_VB_ATTR_COPIES);
+    ASSERT_TRUE(r >= CX_RATIO_LO && r <= CX_RATIO_HI);
+    PASS();
+}
+
 TEST(complexity_py_module_ranges_preserve_calls_with_bounded_work) {
     static const char *const keys[] = {"CBM_WORKERS", "CBM_INDEX_SINGLE_THREAD"};
     char *saved[2] = {NULL, NULL};
@@ -1387,14 +1878,1030 @@ TEST(complexity_py_module_ranges_preserve_calls_with_bounded_work) {
     PASS();
 }
 
+/* ── One file's extraction, counted ────────────────────────────────────
+ * A shape is a head, CX_BINDING_LINES generated rows and a tail. It is
+ * extracted in-process with a work sink bound (resolve_stats.h), then again
+ * with twice the rows, so a counter speaks for that one file and nothing else:
+ * linear work grows about 2x, a scan per row about 4x. */
+enum { CX_BINDING_LINES = 1500, CX_BINDING_LINE_ROOM = 128 };
+
+typedef const char *(*CxLineFn)(char *out, size_t cap, int i);
+
+static char *cx_lines_text(const char *head, CxLineFn line, const char *tail, int lines) {
+    size_t room = strlen(head) + strlen(tail) + (size_t)lines * CX_BINDING_LINE_ROOM + 1;
+    char *source = malloc(room);
+    if (!source)
+        return NULL;
+    size_t length = (size_t)snprintf(source, room, "%s", head);
+    for (int i = 0; i < lines; i++) {
+        char row[CX_BINDING_LINE_ROOM];
+        length += (size_t)snprintf(source + length, room - length, "%s", line(row, sizeof(row), i));
+    }
+    (void)snprintf(source + length, room - length, "%s", tail);
+    return source;
+}
+
+/* The `stat` work of extracting the shape with `lines` rows; 0 on failure. */
+static uint64_t cx_extract_work(CBMLanguage language, const char *path, const char *head,
+                                CxLineFn line, const char *tail, int lines,
+                                cbm_resolve_stat_t stat) {
+    char *source = cx_lines_text(head, line, tail, lines);
+    if (!source)
+        return 0;
+    cbm_resolve_stats_t stats;
+    cbm_resolve_stats_reset(&stats);
+    cbm_resolve_stats_t *previous = cbm_resolve_stats_bind(&stats);
+    CBMFileResult *result =
+        cbm_extract_file(source, (int)strlen(source), language, "test", path, 0, NULL, NULL);
+    cbm_resolve_stats_bind(previous);
+    uint64_t work = result ? cbm_resolve_stats_snapshot(&stats).values[stat] : 0;
+    if (result)
+        cbm_free_result(result);
+    free(source);
+    return work;
+}
+
+/* Work at twice the rows over work at CX_BINDING_LINES rows; *base gets the latter. */
+static double cx_extract_ratio(CBMLanguage language, const char *path, const char *head,
+                               CxLineFn line, const char *tail, cbm_resolve_stat_t stat,
+                               uint64_t *base) {
+    uint64_t first = cx_extract_work(language, path, head, line, tail, CX_BINDING_LINES, stat);
+    uint64_t second = cx_extract_work(language, path, head, line, tail, CX_BINDING_LINES * 2, stat);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    %s %s %llu -> %llu (ratio %.2f)\n", path, cbm_resolve_stat_name(stat),
+           (unsigned long long)first, (unsigned long long)second, ratio);
+    *base = first;
+    return ratio;
+}
+
+/* Each C# class looked through the file's top level for a file-scoped namespace. */
+static const char *cx_line_csharp_class(char *out, size_t cap, int i) {
+    snprintf(out, cap, "class C%d { public int X; int F(int a) { return a; } }\n", i);
+    return out;
+}
+TEST(complexity_csharp_namespace_lookup_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_extract_ratio(CBM_LANG_CSHARP, "classes.cs", "", cx_line_csharp_class, "",
+                                    CBM_RESOLVE_STAT_SYNTAX_CHILD_STEPS, &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* A definition's parent comes through a short list of cached children; the wide root has to
+ * stay on that list while its narrow children come and go. */
+static const char *cx_line_erlang_function(char *out, size_t cap, int i) {
+    snprintf(out, cap, "%% doc %d\nf_%d(A) -> g_%d(A).\ng_%d(B) -> B.\n", i, i, i, i);
+    return out;
+}
+TEST(complexity_doc_lookup_keeps_a_wide_root_cached) {
+    uint64_t base = 0;
+    double ratio =
+        cx_extract_ratio(CBM_LANG_ERLANG, "funcs.erl", "-module(m).\n", cx_line_erlang_function, "",
+                         CBM_RESOLVE_STAT_SYNTAX_CHILD_STEPS, &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* A malformed JSON file parses into one flat ERROR root that holds every token, and the
+ * module description's search for a top-level object walked that root by index (yojson's
+ * compliance fixtures: 100,000 unclosed `[` took 52 s to index, 50,000 `[{"":` took 244 s). */
+static const char *cx_line_json_open_array(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, "[");
+    return out;
+}
+static const char *cx_line_json_open_array_object(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, "[{\"\":");
+    return out;
+}
+TEST(complexity_json_toplevel_object_lookup_is_linear) {
+    uint64_t arrays_base = 0;
+    uint64_t objects_base = 0;
+    double arrays = cx_extract_ratio(CBM_LANG_JSON, "open_arrays.json", "", cx_line_json_open_array,
+                                     "", CBM_RESOLVE_STAT_SYNTAX_CHILD_STEPS, &arrays_base);
+    double objects =
+        cx_extract_ratio(CBM_LANG_JSON, "open_objects.json", "", cx_line_json_open_array_object, "",
+                         CBM_RESOLVE_STAT_SYNTAX_CHILD_STEPS, &objects_base);
+    /* Non-vacuous: every token of the flat root was stepped over at least once. */
+    ASSERT_GTE(arrays_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(objects_base, (uint64_t)CX_BINDING_LINES * 4);
+    ASSERT_TRUE(arrays >= CX_RATIO_LO && arrays <= CX_RATIO_HI);
+    ASSERT_TRUE(objects >= CX_RATIO_LO && objects <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Each struct's fields fold into one text, and each struct used to scan the file's defs. */
+static const char *cx_line_go_struct(char *out, size_t cap, int i) {
+    snprintf(out, cap, "type T%d struct {\n\tA int\n\tB string\n}\n", i);
+    return out;
+}
+static uint64_t cx_field_fold_probes(int lines, int *folded) {
+    *folded = 0;
+    char *source = cx_lines_text("package p\n", cx_line_go_struct, "", lines);
+    if (!source)
+        return 0;
+    CBMFileResult *result =
+        cbm_extract_file(source, (int)strlen(source), CBM_LANG_GO, "p", "a.go", 0, NULL, NULL);
+    uint64_t work = 0;
+    if (result) {
+        CBMFileResult *cache[] = {result};
+        cbm_file_info_t files[] = {{.rel_path = "a.go", .language = CBM_LANG_GO}};
+        char *modules[1] = {NULL};
+        int starts[2] = {0};
+        int count = 0;
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        cbm_resolve_stats_t stats;
+        cbm_resolve_stats_reset(&stats);
+        cbm_resolve_stats_t *previous = cbm_resolve_stats_bind(&stats);
+        CBMLSPDef *defs =
+            cbm_pxc_collect_all_defs(NULL, &arena, cache, files, 1, "p", modules, &count, starts);
+        cbm_resolve_stats_bind(previous);
+        work = cbm_resolve_stats_snapshot(&stats).values[CBM_RESOLVE_STAT_LOOKUP_PROBES];
+        for (int i = 0; defs && i < count; i++) {
+            if (defs[i].label && !strcmp(defs[i].label, "Struct") && defs[i].field_defs &&
+                !strcmp(defs[i].field_defs, "A:int|B:string")) {
+                (*folded)++;
+            }
+        }
+        free(defs);
+        free(modules[0]);
+        cbm_arena_destroy(&arena);
+        cbm_free_result(result);
+    }
+    free(source);
+    return work;
+}
+TEST(complexity_struct_field_fold_is_linear) {
+    int folded_first = 0;
+    int folded_second = 0;
+    uint64_t first = cx_field_fold_probes(CX_BINDING_LINES, &folded_first);
+    uint64_t second = cx_field_fold_probes(CX_BINDING_LINES * 2, &folded_second);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    struct field fold probes %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    /* Every struct still folds both its fields, in declaration order. */
+    ASSERT_EQ(folded_first, CX_BINDING_LINES);
+    ASSERT_EQ(folded_second, CX_BINDING_LINES * 2);
+    ASSERT_GTE(first, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Flat assembly and routines: each statement looks back over its earlier siblings for the
+ * label above it. */
+static const char *cx_line_nasm_instruction(char *out, size_t cap, int i) {
+    snprintf(out, cap, "    mov eax, %d\n", i);
+    return out;
+}
+static const char *cx_line_objectscript_statement(char *out, size_t cap, int i) {
+    snprintf(out, cap, "    Set x = %d\n", i);
+    return out;
+}
+TEST(complexity_flat_preceding_label_is_linear) {
+    uint64_t nasm_base = 0;
+    uint64_t routine_base = 0;
+    double nasm =
+        cx_extract_ratio(CBM_LANG_NASM, "flat.nasm", "global start\nstart:\n",
+                         cx_line_nasm_instruction, "", CBM_RESOLVE_STAT_LOOKUP_PROBES, &nasm_base);
+    double routine = cx_extract_ratio(CBM_LANG_OBJECTSCRIPT_ROUTINE, "Flat.mac", "Main()\n",
+                                      cx_line_objectscript_statement, "",
+                                      CBM_RESOLVE_STAT_LOOKUP_PROBES, &routine_base);
+    ASSERT_GTE(nasm_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(routine_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(nasm >= CX_RATIO_LO && nasm <= CX_RATIO_HI);
+    ASSERT_TRUE(routine >= CX_RATIO_LO && routine <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Nested declarations: each identifier's usage classifiers climb towards the root, and
+ * Kotlin's grammar gives them little to stop at, so depth d cost d per identifier. */
+enum { CX_NEST_DEPTH = 400 };
+static uint64_t cx_usage_climb_work(int depth) {
+    static const char open[] = "object A {\n", close[] = "}\n";
+    size_t room = (size_t)depth * (sizeof(open) + sizeof(close)) + 1;
+    char *source = malloc(room);
+    if (!source)
+        return 0;
+    size_t length = 0;
+    for (int i = 0; i < depth; i++)
+        length += (size_t)snprintf(source + length, room - length, "%s", open);
+    for (int i = 0; i < depth; i++)
+        length += (size_t)snprintf(source + length, room - length, "%s", close);
+    cbm_usage_field_lookup_test_reset();
+    CBMFileResult *result =
+        cbm_extract_file(source, (int)length, CBM_LANG_KOTLIN, "test", "nest.kt", 0, NULL, NULL);
+    uint64_t work = result ? cbm_usage_field_lookup_test_work() : 0;
+    if (result)
+        cbm_free_result(result);
+    free(source);
+    return work;
+}
+TEST(complexity_usage_classifiers_on_deep_nesting_are_linear) {
+    uint64_t first = cx_usage_climb_work(CX_NEST_DEPTH);
+    uint64_t second = cx_usage_climb_work(CX_NEST_DEPTH * 2);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    nest.kt usage climb %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_GTE(first, (uint64_t)CX_NEST_DEPTH);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Every call's spawn check read every import row of its file. A file of N imports and N calls:
+ * a callee no row names, a callee the last rows name, and a bare spawn that needs its module
+ * imported, which only the last row does. */
+enum { CX_SPAWN_NAME = 32 };
+static const char *cx_line_tcl_source_call(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, "source");
+    return out;
+}
+static const char *cx_line_py_member_call(char *out, size_t cap, int i) {
+    snprintf(out, cap, "mod_%d.call", i);
+    return out;
+}
+static const char *cx_line_js_spawn_call(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, "spawn");
+    return out;
+}
+/* Probes of `count` calls against `count` rows; *matched gets how many calls matched a spawn. */
+static uint64_t cx_spawn_match_probes(CBMLanguage language, CxLineFn line, const char *last_module,
+                                      int count, int *matched) {
+    *matched = 0;
+    CBMImport *rows = calloc((size_t)count, sizeof(*rows));
+    char *text = malloc((size_t)count * 2 * CX_SPAWN_NAME);
+    if (!rows || !text) {
+        free(rows);
+        free(text);
+        return 0;
+    }
+    for (int i = 0; i < count; i++) {
+        char *local = text + (size_t)i * 2 * CX_SPAWN_NAME;
+        char *path = local + CX_SPAWN_NAME;
+        snprintf(local, CX_SPAWN_NAME, "mod_%d", i);
+        snprintf(path, CX_SPAWN_NAME, "pkg/mod_%d", i);
+        rows[i].local_name = local;
+        rows[i].module_path = i == count - 1 && last_module ? last_module : path;
+    }
+    cbm_resolve_stats_t stats;
+    cbm_resolve_stats_reset(&stats);
+    cbm_resolve_stats_t *previous = cbm_resolve_stats_bind(&stats);
+    cbm_spawn_file_begin(rows, count);
+    for (int i = 0; i < count; i++) {
+        char callee[CX_SPAWN_NAME];
+        *matched += cbm_spawn_match(language, line(callee, sizeof(callee), i), rows, count) != NULL;
+    }
+    cbm_spawn_file_end();
+    cbm_resolve_stats_bind(previous);
+    free(rows);
+    free(text);
+    return cbm_resolve_stats_snapshot(&stats).values[CBM_RESOLVE_STAT_LOOKUP_PROBES];
+}
+/* Probes at twice the size over probes at CX_BINDING_LINES; *base gets the latter, *matched_ok
+ * whether both sizes matched matches_per_call spawns per call. */
+static double cx_spawn_ratio(const char *label, CBMLanguage language, CxLineFn line,
+                             const char *last_module, int matches_per_call, uint64_t *base,
+                             bool *matched_ok) {
+    int matched_first = 0;
+    int matched_second = 0;
+    uint64_t first =
+        cx_spawn_match_probes(language, line, last_module, CX_BINDING_LINES, &matched_first);
+    uint64_t second =
+        cx_spawn_match_probes(language, line, last_module, CX_BINDING_LINES * 2, &matched_second);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    %s lookup_probes %llu -> %llu (ratio %.2f, matched %d, %d)\n", label,
+           (unsigned long long)first, (unsigned long long)second, ratio, matched_first,
+           matched_second);
+    *base = first;
+    *matched_ok = matched_first == CX_BINDING_LINES * matches_per_call &&
+                  matched_second == CX_BINDING_LINES * 2 * matches_per_call;
+    return ratio;
+}
+TEST(complexity_spawn_match_is_linear_in_a_files_imports) {
+    uint64_t tcl_base = 0;
+    uint64_t py_base = 0;
+    uint64_t js_base = 0;
+    bool tcl_matched = false;
+    bool py_matched = false;
+    bool js_matched = false;
+    double tcl = cx_spawn_ratio("tcl source", CBM_LANG_TCL, cx_line_tcl_source_call, NULL, 0,
+                                &tcl_base, &tcl_matched);
+    double py = cx_spawn_ratio("py member", CBM_LANG_PYTHON, cx_line_py_member_call, NULL, 0,
+                               &py_base, &py_matched);
+    double js = cx_spawn_ratio("js spawn", CBM_LANG_JAVASCRIPT, cx_line_js_spawn_call,
+                               "child_process", 1, &js_base, &js_matched);
+    ASSERT_TRUE(tcl_matched && py_matched && js_matched);
+    ASSERT_GTE(tcl_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(py_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(js_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(tcl >= CX_RATIO_LO && tcl <= CX_RATIO_HI);
+    ASSERT_TRUE(py >= CX_RATIO_LO && py <= CX_RATIO_HI);
+    ASSERT_TRUE(js >= CX_RATIO_LO && js <= CX_RATIO_HI);
+    PASS();
+}
+
+/* The first row with a path answers for a name, whatever its later rows say, and rows the file
+ * did not name are read. Every call asks twice, since the second answer comes from what the
+ * first left behind. */
+enum { CX_SPAWN_LONG_NAME = 1024 };
+TEST(complexity_spawn_file_index_answers_as_the_rows_do) {
+    static const CBMImport rows[] = {
+        {.local_name = NULL, .module_path = "subprocess"},
+        {.local_name = "sp", .module_path = NULL},
+        {.local_name = "sp", .module_path = "subprocess"},
+        {.local_name = "sp", .module_path = "os"},
+        {.local_name = "run", .module_path = "subprocess.run"},
+        {.local_name = "cp", .module_path = "node:child_process"},
+        {.local_name = "spawn", .module_path = "child_process"},
+        {.local_name = "exec", .module_path = "os/exec"},
+        {.local_name = "os", .module_path = "os"},
+        {.local_name = "open3", .module_path = "open3"},
+        {.local_name = "", .module_path = "empty"},
+        {.local_name = "System.Process", .module_path = "System.Process"},
+    };
+    static const CBMImport others[] = {{.local_name = "sp", .module_path = "os"},
+                                       {.local_name = "spawn", .module_path = "fs"}};
+    static const CBMLanguage languages[] = {
+        CBM_LANG_PYTHON, CBM_LANG_JAVASCRIPT, CBM_LANG_TYPESCRIPT, CBM_LANG_GO,   CBM_LANG_C,
+        CBM_LANG_RUBY,   CBM_LANG_HASKELL,    CBM_LANG_TCL,        CBM_LANG_BASH,
+    };
+    char long_name[CX_SPAWN_LONG_NAME];
+    memset(long_name, 'n', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    const char *const callees[] = {
+        "sp.run",       "sp.check_output",
+        "sp",           "run",
+        "cp.spawn",     "cp.exec",
+        "spawn",        "exec",
+        "exec.Command", "os.exec",
+        "os.system",    "system",
+        "source",       "missing",
+        "missing.run",  "a::b",
+        ".run",         "",
+        "callProcess",  "Open3.popen3",
+        long_name,
+    };
+    int rows_count = (int)(sizeof(rows) / sizeof(rows[0]));
+    int others_count = (int)(sizeof(others) / sizeof(others[0]));
+    int spawns = 0;
+    for (size_t l = 0; l < sizeof(languages) / sizeof(languages[0]); l++) {
+        for (size_t c = 0; c < sizeof(callees) / sizeof(callees[0]); c++) {
+            const cbm_spawn_api_t *read =
+                cbm_spawn_match(languages[l], callees[c], rows, rows_count);
+            const cbm_spawn_api_t *read_other =
+                cbm_spawn_match(languages[l], callees[c], others, others_count);
+            cbm_spawn_file_begin(rows, rows_count);
+            ASSERT_TRUE(cbm_spawn_match(languages[l], callees[c], rows, rows_count) == read);
+            ASSERT_TRUE(cbm_spawn_match(languages[l], callees[c], rows, rows_count) == read);
+            ASSERT_TRUE(cbm_spawn_match(languages[l], callees[c], others, others_count) ==
+                        read_other);
+            ASSERT_TRUE(cbm_spawn_match(languages[l], callees[c], NULL, 0) ==
+                        cbm_spawn_match(languages[l], callees[c], others, 0));
+            cbm_spawn_file_end();
+            spawns += read != NULL;
+        }
+    }
+    /* Both rule families answered, so the comparison is not of NULL with NULL. */
+    ASSERT_GTE(spawns, 8);
+    ASSERT_NOT_NULL(cbm_spawn_match(CBM_LANG_PYTHON, "sp.run", rows, rows_count));
+    ASSERT_NOT_NULL(cbm_spawn_match(CBM_LANG_JAVASCRIPT, "spawn", rows, rows_count));
+    ASSERT_TRUE(cbm_spawn_match(CBM_LANG_JAVASCRIPT, "spawn", others, others_count) == NULL);
+    PASS();
+}
+
+/* A function of route registrations asks, for each, what its receiver was bound to: a
+ * parameter no statement binds, a local bound once at the top, and groups bound just before
+ * their route. Each answer is a binary search, so the work is near linear, not linear. */
+static const char *cx_line_go_route(char *out, size_t cap, int i) {
+    snprintf(out, cap, "  r.GET(\"/p%d\", h)\n", i);
+    return out;
+}
+static const char *cx_line_go_group(char *out, size_t cap, int i) {
+    snprintf(out, cap, "  g%d := r.Group(\"/g%d\")\n  g%d.GET(\"/x\", h)\n", i, i, i);
+    return out;
+}
+TEST(complexity_go_route_bindings_are_near_linear) {
+    uint64_t param_base = 0;
+    uint64_t local_base = 0;
+    uint64_t group_base = 0;
+    double param =
+        cx_extract_ratio(CBM_LANG_GO, "routes.go", "package main\nfunc Register(r Router) {\n",
+                         cx_line_go_route, "}\n", CBM_RESOLVE_STAT_LOOKUP_PROBES, &param_base);
+    double local = cx_extract_ratio(
+        CBM_LANG_GO, "routes.go", "package main\nfunc Register() {\n  r := New()\n",
+        cx_line_go_route, "}\n", CBM_RESOLVE_STAT_LOOKUP_PROBES, &local_base);
+    double group =
+        cx_extract_ratio(CBM_LANG_GO, "routes.go", "package main\nfunc Register(r Router) {\n",
+                         cx_line_go_group, "}\n", CBM_RESOLVE_STAT_LOOKUP_PROBES, &group_base);
+    ASSERT_GTE(param_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(local_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(group_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(param >= CX_RATIO_LO && param <= CX_RATIO_HI);
+    ASSERT_TRUE(local >= CX_RATIO_LO && local <= CX_RATIO_HI);
+    ASSERT_TRUE(group >= CX_RATIO_LO && group <= CX_RATIO_HI);
+    PASS();
+}
+
+/* ── Language passes: imports and registrations found by name ───────────
+ * Extraction runs the file's own language pass in-process. Its searches of the
+ * import table and the registry charge lsp_work.h, one step per row compared or
+ * copied, so a pass that searches per definition or per use shows about 4x when
+ * the rows double, and one that asks by name about 2x. */
+static uint64_t cx_fnv(uint64_t hash, const char *text) {
+    for (const char *at = text ? text : "\x01"; *at; at++)
+        hash = (hash ^ (unsigned char)*at) * UINT64_C(0x100000001B3);
+    return (hash ^ 0xff) * UINT64_C(0x100000001B3);
+}
+
+/* What the pass resolved, in order: a change of answer changes this digest. */
+static uint64_t cx_resolved_digest(const CBMResolvedCallArray *calls) {
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    for (int i = 0; i < calls->count; i++) {
+        const CBMResolvedCall *call = &calls->items[i];
+        char numbers[64];
+        snprintf(numbers, sizeof(numbers), "%d:%u:%u:%.3f", (int)call->kind, call->site_start_byte,
+                 call->site_end_byte, (double)call->confidence);
+        hash = cx_fnv(hash, call->caller_qn);
+        hash = cx_fnv(hash, call->callee_qn);
+        hash = cx_fnv(hash, call->strategy);
+        hash = cx_fnv(hash, call->reason);
+        hash = cx_fnv(hash, numbers);
+    }
+    return hash;
+}
+
+static uint64_t cx_lsp_steps_of(CBMLanguage language, const char *path, const char *source,
+                                int *resolved, uint64_t *digest) {
+    (void)cbm_lsp_work_take();
+    CBMFileResult *result =
+        cbm_extract_file(source, (int)strlen(source), language, "test", path, 0, NULL, NULL);
+    uint64_t work = cbm_lsp_work_take();
+    *resolved = result ? result->resolved_calls.count : -1;
+    *digest = result ? cx_resolved_digest(&result->resolved_calls) : 0;
+    if (!result || result->lsp_skipped)
+        work = 0;
+    if (result)
+        cbm_free_result(result);
+    return work;
+}
+
+static uint64_t cx_extract_lsp_steps(CBMLanguage language, const char *path, const char *head,
+                                     CxLineFn line, const char *tail, int lines, int *resolved,
+                                     uint64_t *digest) {
+    char *source = cx_lines_text(head, line, tail, lines);
+    if (!source)
+        return 0;
+    uint64_t work = cx_lsp_steps_of(language, path, source, resolved, digest);
+    free(source);
+    return work;
+}
+
+/* Steps at twice the rows over steps at CX_BINDING_LINES rows; *base gets the latter.
+ * The resolved rows and their digest are printed so two builds can be compared. */
+static double cx_pass_ratio(CBMLanguage language, const char *path, const char *head, CxLineFn line,
+                            const char *tail, uint64_t *base) {
+    int resolved[2];
+    uint64_t digest[2];
+    uint64_t first = cx_extract_lsp_steps(language, path, head, line, tail, CX_BINDING_LINES,
+                                          &resolved[0], &digest[0]);
+    uint64_t second = cx_extract_lsp_steps(language, path, head, line, tail, CX_BINDING_LINES * 2,
+                                           &resolved[1], &digest[1]);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    %s lsp steps %llu -> %llu (ratio %.2f); resolved %d/%016llx, %d/%016llx\n", path,
+           (unsigned long long)first, (unsigned long long)second, ratio, resolved[0],
+           (unsigned long long)digest[0], resolved[1], (unsigned long long)digest[1]);
+    *base = first;
+    return ratio;
+}
+
+/* The table says the same whichever way a name is found. */
+TEST(complexity_name_rows_answer_as_a_scan_does) {
+    enum { COUNT = 64 };
+    const char *names[COUNT];
+    char storage[COUNT][8];
+    for (int i = 0; i < COUNT; i++) {
+        snprintf(storage[i], sizeof(storage[i]), "n%d", i % 7);
+        names[i] = i % 11 == 5 ? NULL : storage[i];
+    }
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMNameRows rows = {0};
+    bool same = true;
+    /* Both short of the threshold and past it; the table may grow between questions. */
+    for (int count = 1; count <= COUNT; count++) {
+        for (int v = 0; v < 8; v++) {
+            char name[8];
+            snprintf(name, sizeof(name), "n%d", v);
+            int expected = -1;
+            for (int i = 0; i < count && expected < 0; i++)
+                if (names[i] && !strcmp(names[i], name))
+                    expected = i;
+            int got = cbm_name_rows_first(&rows, &arena, names, count, name);
+            while (same && expected >= 0) {
+                same = got == expected;
+                int after = -1;
+                for (int i = expected + 1; i < count && after < 0; i++)
+                    if (names[i] && !strcmp(names[i], name))
+                        after = i;
+                got = cbm_name_rows_next(&rows, names, count, name, got);
+                expected = after;
+            }
+            same = same && got == -1;
+        }
+    }
+    cbm_arena_destroy(&arena);
+    ASSERT_TRUE(same);
+    PASS();
+}
+
+/* Python's own pass copied its import table on every import, joined each import
+ * to every import statement of the module and each statement's items to every
+ * import, and scanned the table for each reference. */
+static const char *cx_line_py_import_pair(char *out, size_t cap, int i) {
+    snprintf(out, cap, "import pkg_%d.part\nfrom mod_%d import name_%d\nname_%d()\n", i, i, i, i);
+    return out;
+}
+static const char *cx_line_py_from_item(char *out, size_t cap, int i) {
+    snprintf(out, cap, "    name_%d,\n", i);
+    return out;
+}
+TEST(complexity_python_pass_import_join_is_linear) {
+    uint64_t base = 0;
+    double ratio =
+        cx_pass_ratio(CBM_LANG_PYTHON, "pairs.py", "", cx_line_py_import_pair, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+/* One statement can hold them all: generated SDK packages re-export thousands of names. */
+TEST(complexity_python_pass_wide_from_import_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_PYTHON, "reexport.py", "from .models import (\n",
+                                 cx_line_py_from_item, ")\n", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Imports, then a use of each: every use scanned the imports. */
+typedef struct {
+    CBMLanguage language;
+    const char *path, *head, *imported, *middle, *used, *tail;
+} CxImportShape;
+
+static uint64_t cx_import_shape_steps(const CxImportShape *shape, int lines, int *resolved,
+                                      uint64_t *digest) {
+    size_t room = strlen(shape->head) + strlen(shape->middle) + strlen(shape->tail) +
+                  (size_t)lines * CX_BINDING_LINE_ROOM * 2 + 1;
+    char *source = malloc(room);
+    if (!source)
+        return 0;
+    size_t length = (size_t)snprintf(source, room, "%s", shape->head);
+    for (int i = 0; i < lines; i++)
+        length += (size_t)snprintf(source + length, room - length, shape->imported, i, i);
+    length += (size_t)snprintf(source + length, room - length, "%s", shape->middle);
+    for (int i = 0; i < lines; i++)
+        length += (size_t)snprintf(source + length, room - length, shape->used, i, i);
+    (void)snprintf(source + length, room - length, "%s", shape->tail);
+    uint64_t work = cx_lsp_steps_of(shape->language, shape->path, source, resolved, digest);
+    free(source);
+    return work;
+}
+
+static double cx_import_shape_ratio(const CxImportShape *shape, int lines, uint64_t *base) {
+    int resolved[2];
+    uint64_t digest[2];
+    uint64_t first = cx_import_shape_steps(shape, lines, &resolved[0], &digest[0]);
+    uint64_t second = cx_import_shape_steps(shape, lines * 2, &resolved[1], &digest[1]);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    %s lsp steps %llu -> %llu (ratio %.2f); resolved %d/%016llx, %d/%016llx\n",
+           shape->path, (unsigned long long)first, (unsigned long long)second, ratio, resolved[0],
+           (unsigned long long)digest[0], resolved[1], (unsigned long long)digest[1]);
+    *base = first;
+    return ratio;
+}
+
+TEST(complexity_go_import_uses_are_linear) {
+    static const CxImportShape shape = {CBM_LANG_GO,
+                                        "uses.go",
+                                        "package p\nimport (\n",
+                                        "\tq%d \"example.com/q%d\"\n",
+                                        ")\nfunc F() {\n",
+                                        "\tq%d.G()\n",
+                                        "}\n"};
+    uint64_t base = 0;
+    double ratio = cx_import_shape_ratio(&shape, CX_BINDING_LINES, &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Go's own pass looked for each method's receiver among all the file's types, and
+ * patched each alias, interface and struct after a scan of the registry. */
+static const char *cx_line_go_types(char *out, size_t cap, int i) {
+    snprintf(out, cap,
+             "type T%d struct{ A int }\ntype U%d = T%d\ntype I%d interface{ M() int }\n"
+             "func (t T%d) M() int { return t.A }\n",
+             i, i, i, i, i);
+    return out;
+}
+TEST(complexity_go_pass_registration_is_linear) {
+    uint64_t base = 0;
+    double ratio =
+        cx_pass_ratio(CBM_LANG_GO, "types.go", "package p\n", cx_line_go_types, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Each generic function patched the first registration of its name after a scan. */
+static const char *cx_line_go_generic(char *out, size_t cap, int i) {
+    snprintf(out, cap, "func F%d[T any](a T) T { return a }\n", i);
+    return out;
+}
+TEST(complexity_go_generic_registration_is_linear) {
+    uint64_t base = 0;
+    double ratio =
+        cx_pass_ratio(CBM_LANG_GO, "generic.go", "package p\n", cx_line_go_generic, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+TEST(complexity_java_import_uses_are_linear) {
+    static const CxImportShape shape = {CBM_LANG_JAVA,
+                                        "Uses.java",
+                                        "",
+                                        "import p.q%d.R%d;\n",
+                                        "public class Uses { void f() {\n",
+                                        "  R%d.call();\n",
+                                        "} }\n"};
+    uint64_t base = 0;
+    double ratio = cx_import_shape_ratio(&shape, CX_BINDING_LINES, &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+/* Each call also does work that does not grow with the file (it asks the standard
+ * library), so the static imports' scan only dominates at a larger size. */
+TEST(complexity_java_static_import_uses_are_linear) {
+    enum { STATIC_IMPORT_LINES = 4500 };
+    static const CxImportShape shape = {CBM_LANG_JAVA,
+                                        "Statics.java",
+                                        "",
+                                        "import static p.Q%d.m%d;\n",
+                                        "public class Statics { void f() {\n",
+                                        "  m%d();\n",
+                                        "} }\n"};
+    uint64_t base = 0;
+    double ratio = cx_import_shape_ratio(&shape, STATIC_IMPORT_LINES, &base);
+    ASSERT_GTE(base, (uint64_t)STATIC_IMPORT_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Java's own pass looked for each class among all registered types to fill its
+ * bases and fields, and for each method among all registered functions. */
+static const char *cx_line_java_class(char *out, size_t cap, int i) {
+    snprintf(out, cap, "class C%d extends B { int f; void m(int a) { } }\n", i);
+    return out;
+}
+TEST(complexity_java_class_registration_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_JAVA, "Classes.java", "", cx_line_java_class, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* A type name no import explains looked through every registered type. */
+static const char *cx_line_java_unknown_type(char *out, size_t cap, int i) {
+    snprintf(out, cap, "class A%d { Unknown%d field; Unknown%d get() { return field; } }\n", i, i,
+             i);
+    return out;
+}
+TEST(complexity_java_short_name_fallback_is_linear) {
+    uint64_t base = 0;
+    double ratio =
+        cx_pass_ratio(CBM_LANG_JAVA, "Types.java", "", cx_line_java_unknown_type, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* The tail index must answer what the scan answers, duplicates and later indexes included. */
+static int cx_type_row(const CBMTypeRegistry *reg, const char *name) {
+    const CBMRegisteredType *found = cbm_registry_lookup_type(reg, name);
+    return found ? (int)(found - reg->types) : -1;
+}
+static int cx_func_row(const CBMTypeRegistry *reg, const char *name) {
+    const CBMRegisteredFunc *found = cbm_registry_lookup_func(reg, name);
+    return found ? (int)(found - reg->funcs) : -1;
+}
+TEST(complexity_registry_tail_answers_as_a_scan_does) {
+    enum { ROWS = 600, NAMES = 250, INDEX_AT = 200, PROBE_STEP = 37 };
+    CBMArena arena, tail_arena, idx_arena;
+    cbm_arena_init(&arena);
+    cbm_arena_init(&tail_arena);
+    cbm_arena_init(&idx_arena);
+    CBMTypeRegistry with, without;
+    cbm_registry_init(&with, &arena);
+    cbm_registry_init(&without, &arena);
+    with.tail_arena = &tail_arena;
+    bool memo_used = false;
+    bool func_memo_used = false;
+    for (int i = 0; i < ROWS; i++) {
+        char name[CX_BINDING_LINE_ROOM];
+        snprintf(name, sizeof(name), "t%d", i % NAMES);
+        const char *qn = cbm_arena_strdup(&arena, name);
+        CBMRegisteredType type = {.qualified_name = qn, .short_name = qn};
+        CBMRegisteredFunc func = {.qualified_name = qn, .short_name = qn};
+        cbm_registry_add_type(&with, type);
+        cbm_registry_add_type(&without, type);
+        cbm_registry_add_func(&with, func);
+        cbm_registry_add_func(&without, func);
+        if (i == INDEX_AT) {
+            cbm_registry_finalize_into(&with, &idx_arena);
+            cbm_registry_finalize_into(&without, &idx_arena);
+        }
+        memo_used = memo_used || with.type_tail.synced > with.type_tail.start;
+        func_memo_used = func_memo_used || with.func_tail.synced > with.func_tail.start;
+        for (int probe = 0; probe < NAMES + PROBE_STEP; probe += PROBE_STEP) {
+            char ask[CX_BINDING_LINE_ROOM];
+            snprintf(ask, sizeof(ask), "t%d", probe);
+            ASSERT_EQ(cx_type_row(&with, ask), cx_type_row(&without, ask));
+            ASSERT_EQ(cx_func_row(&with, ask), cx_func_row(&without, ask));
+            const CBMRegisteredType *own_with = cbm_registry_first_own_type(&with, ask);
+            const CBMRegisteredType *own_without = cbm_registry_first_own_type(&without, ask);
+            ASSERT_EQ(own_with ? (int)(own_with - with.types) : -1,
+                      own_without ? (int)(own_without - without.types) : -1);
+            const CBMRegisteredFunc *fn_with = cbm_registry_first_own_func(&with, ask);
+            const CBMRegisteredFunc *fn_without = cbm_registry_first_own_func(&without, ask);
+            ASSERT_EQ(fn_with ? (int)(fn_with - with.funcs) : -1,
+                      fn_without ? (int)(fn_without - without.funcs) : -1);
+        }
+    }
+    ASSERT_TRUE(memo_used);
+    ASSERT_TRUE(func_memo_used);
+    cbm_arena_destroy(&idx_arena);
+    cbm_arena_destroy(&tail_arena);
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+TEST(complexity_kotlin_import_uses_are_linear) {
+    static const CxImportShape shape = {
+        CBM_LANG_KOTLIN, "uses.kt",        "package p\n", "import q.r%d.S%d\n",
+        "fun f() {\n",   "  S%d.call()\n", "}\n"};
+    uint64_t base = 0;
+    double ratio = cx_import_shape_ratio(&shape, CX_BINDING_LINES, &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* A file of classes: each one's registration looked at all that were registered before. */
+static const char *cx_line_kotlin_class(char *out, size_t cap, int i) {
+    snprintf(out, cap, "class C%d { val x: Int = 1\n fun f(a: Int): Int = a }\n", i);
+    return out;
+}
+TEST(complexity_kotlin_class_registration_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_KOTLIN, "classes.kt", "package p\n", cx_line_kotlin_class,
+                                 "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+TEST(complexity_ts_import_uses_are_linear) {
+    static const CxImportShape typescript = {
+        CBM_LANG_TYPESCRIPT, "uses.ts", "", "import { n_%d } from './m_%d';\n", "",
+        "n_%d();\n",         ""};
+    static const CxImportShape javascript = {
+        CBM_LANG_JAVASCRIPT, "uses.js", "", "import { n_%d } from './m_%d.js';\n", "",
+        "n_%d();\n",         ""};
+    uint64_t ts_base = 0;
+    uint64_t js_base = 0;
+    double ts_ratio = cx_import_shape_ratio(&typescript, CX_BINDING_LINES, &ts_base);
+    double js_ratio = cx_import_shape_ratio(&javascript, CX_BINDING_LINES, &js_base);
+    ASSERT_GTE(ts_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(js_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ts_ratio >= CX_RATIO_LO && ts_ratio <= CX_RATIO_HI);
+    ASSERT_TRUE(js_ratio >= CX_RATIO_LO && js_ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* TypeScript's own pass listed each type's methods by scanning every function,
+ * and patched each class, alias, JSDoc signature and inferred return after a
+ * scan of the registry. */
+static const char *cx_line_ts_class(char *out, size_t cap, int i) {
+    snprintf(out, cap,
+             "export class C%d { x: number = 1; m(a: number): number { return a; } }\n"
+             "type A%d = C%d;\n",
+             i, i, i);
+    return out;
+}
+TEST(complexity_ts_class_registration_is_linear) {
+    uint64_t base = 0;
+    double ratio =
+        cx_pass_ratio(CBM_LANG_TYPESCRIPT, "classes.ts", "", cx_line_ts_class, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+static const char *cx_line_js_function_pair(char *out, size_t cap, int i) {
+    snprintf(out, cap,
+             "/** @returns {number} */\nfunction f_%d(a) { return g_%d(a); }\n"
+             "function g_%d(b) { return b; }\n",
+             i, i, i);
+    return out;
+}
+TEST(complexity_js_pass_registry_lookups_are_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_JAVASCRIPT, "pairs.js", "export {};\n",
+                                 cx_line_js_function_pair, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+TEST(complexity_rust_import_uses_are_linear) {
+    static const CxImportShape shape = {
+        CBM_LANG_RUST,  "uses.rs",      "",   "use crate::m%d::f%d;\n",
+        "fn run() {\n", "    f%d();\n", "}\n"};
+    uint64_t base = 0;
+    double ratio = cx_import_shape_ratio(&shape, CX_BINDING_LINES, &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Rust's registry build patched each trait, impl method and free function after a
+ * scan of every registered type or function. */
+static const char *cx_line_rust_items(char *out, size_t cap, int i) {
+    snprintf(out, cap,
+             "pub trait T%d { fn m(&self); }\nimpl S%d { pub fn n(&self) -> i32 { 1 } }\n"
+             "fn f%d() -> i32 { 1 }\n",
+             i, i, i);
+    return out;
+}
+TEST(complexity_rust_pass_registration_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_RUST, "items.rs", "", cx_line_rust_items, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Each derive and each struct's fields looked for their type among all registered. */
+static const char *cx_line_rust_derive(char *out, size_t cap, int i) {
+    snprintf(out, cap, "#[derive(Clone, Debug)]\npub struct S%d { pub a: i32 }\n", i);
+    return out;
+}
+TEST(complexity_rust_derive_registration_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_RUST, "derive.rs", "", cx_line_rust_derive, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* C#'s own pass patched each method's parameters and return type, and each class's
+ * fields, after a scan of every registered function or type. Every definition also
+ * does work of its own, so the scans show at this size. */
+static const char *cx_line_csharp_methods(char *out, size_t cap, int i) {
+    snprintf(out, cap,
+             "class C%d { public int X; int F(int a) { return a; } int G() { return 1; } "
+             "int H() { return 1; } }\n",
+             i);
+    return out;
+}
+TEST(complexity_csharp_pass_registration_is_linear) {
+    enum { CSHARP_LINES = 3000 };
+    int resolved[2];
+    uint64_t digest[2];
+    uint64_t first = cx_extract_lsp_steps(CBM_LANG_CSHARP, "methods.cs", "", cx_line_csharp_methods,
+                                          "", CSHARP_LINES, &resolved[0], &digest[0]);
+    uint64_t second =
+        cx_extract_lsp_steps(CBM_LANG_CSHARP, "methods.cs", "", cx_line_csharp_methods, "",
+                             CSHARP_LINES * 2, &resolved[1], &digest[1]);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    methods.cs lsp steps %llu -> %llu (ratio %.2f); resolved %d/%016llx, %d/%016llx\n",
+           (unsigned long long)first, (unsigned long long)second, ratio, resolved[0],
+           (unsigned long long)digest[0], resolved[1], (unsigned long long)digest[1]);
+    ASSERT_GTE(first, (uint64_t)CSHARP_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+TEST(complexity_php_import_uses_are_linear) {
+    static const CxImportShape shape = {CBM_LANG_PHP,
+                                        "uses.php",
+                                        "<?php\nnamespace App;\n",
+                                        "use Lib\\A%d;\n",
+                                        "function f() {\n",
+                                        "  A%d::go();\n",
+                                        "}\n"};
+    uint64_t base = 0;
+    double ratio = cx_import_shape_ratio(&shape, CX_BINDING_LINES, &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* A call to a name nothing declares looked through every registered function. */
+static const char *cx_line_php_unknown_call(char *out, size_t cap, int i) {
+    snprintf(out, cap, "function f_%d() { return g_%d(); }\n", i, i);
+    return out;
+}
+TEST(complexity_php_short_name_fallback_is_linear) {
+    uint64_t base = 0;
+    double ratio =
+        cx_pass_ratio(CBM_LANG_PHP, "calls.php", "<?php\n", cx_line_php_unknown_call, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Each method's declared or documented return type patched its registration after
+ * a scan of every registered function. The classes sit in namespace blocks of a
+ * hundred: the class walk's fixed stack skips the children of a node wider than
+ * it holds (php_lsp_collect_class_fields), so one flat list would not grow. */
+enum { CX_PHP_CLASS_GROUP = 100 };
+static const char *cx_line_php_returns(char *out, size_t cap, int i) {
+    int at = 0;
+    if (i > 0 && i % CX_PHP_CLASS_GROUP == 0)
+        at = snprintf(out, cap, "}\nnamespace N%d {\n", i / CX_PHP_CLASS_GROUP);
+    snprintf(out + at, cap - (size_t)at,
+             "class C%d { function m(): int { return 1; }\n/** @return int */\n"
+             "function n() { return 1; } }\n",
+             i);
+    return out;
+}
+TEST(complexity_php_method_returns_are_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_PHP, "returns.php", "<?php\nnamespace N0 {\n",
+                                 cx_line_php_returns, "}\n", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
 SUITE(complexity) {
     RUN_TEST(complexity_py_module_ranges_preserve_calls_with_bounded_work);
     RUN_TEST(complexity_rescript_error_recovery_lexing_is_linear);
+    RUN_TEST(complexity_vbnet_attribute_lexing_is_linear);
     RUN_TEST(complexity_replicated_modules_scale_linearly);
     RUN_TEST(complexity_perfile_registry_work_is_linear);
     RUN_TEST(complexity_infra_resolution_is_linear);
     RUN_TEST(complexity_importance_scoring_is_linear);
     RUN_TEST(complexity_shared_package_growth_stays_linear);
+    RUN_TEST(complexity_ts_shared_barrel_stays_linear);
+    RUN_TEST(complexity_ts_barrel_chain_stays_linear);
+    RUN_TEST(complexity_ts_barrels_share_a_star_target);
+    RUN_TEST(complexity_ts_nested_barrels_times_names_stay_linear);
     RUN_TEST(complexity_py_submodule_probe_avoids_registry_scan);
     RUN_TEST(complexity_throughput_report_written);
+    RUN_TEST(complexity_csharp_namespace_lookup_is_linear);
+    RUN_TEST(complexity_doc_lookup_keeps_a_wide_root_cached);
+    RUN_TEST(complexity_json_toplevel_object_lookup_is_linear);
+    RUN_TEST(complexity_struct_field_fold_is_linear);
+    RUN_TEST(complexity_flat_preceding_label_is_linear);
+    RUN_TEST(complexity_usage_classifiers_on_deep_nesting_are_linear);
+    RUN_TEST(complexity_spawn_match_is_linear_in_a_files_imports);
+    RUN_TEST(complexity_spawn_file_index_answers_as_the_rows_do);
+    RUN_TEST(complexity_go_route_bindings_are_near_linear);
+    RUN_TEST(complexity_name_rows_answer_as_a_scan_does);
+    RUN_TEST(complexity_python_pass_import_join_is_linear);
+}
+
+/* Second half of complexity, split so the 41-test scaling battery runs across
+ * two parallel workers/shards instead of straggling on sanitizer legs. */
+SUITE(complexity_b) {
+    RUN_TEST(complexity_python_pass_wide_from_import_is_linear);
+    RUN_TEST(complexity_go_import_uses_are_linear);
+    RUN_TEST(complexity_go_pass_registration_is_linear);
+    RUN_TEST(complexity_go_generic_registration_is_linear);
+    RUN_TEST(complexity_java_import_uses_are_linear);
+    RUN_TEST(complexity_java_static_import_uses_are_linear);
+    RUN_TEST(complexity_java_class_registration_is_linear);
+    RUN_TEST(complexity_java_short_name_fallback_is_linear);
+    RUN_TEST(complexity_registry_tail_answers_as_a_scan_does);
+    RUN_TEST(complexity_kotlin_import_uses_are_linear);
+    RUN_TEST(complexity_kotlin_class_registration_is_linear);
+    RUN_TEST(complexity_ts_import_uses_are_linear);
+    RUN_TEST(complexity_ts_class_registration_is_linear);
+    RUN_TEST(complexity_js_pass_registry_lookups_are_linear);
+    RUN_TEST(complexity_rust_import_uses_are_linear);
+    RUN_TEST(complexity_rust_pass_registration_is_linear);
+    RUN_TEST(complexity_rust_derive_registration_is_linear);
+    RUN_TEST(complexity_csharp_pass_registration_is_linear);
+    RUN_TEST(complexity_php_import_uses_are_linear);
+    RUN_TEST(complexity_php_short_name_fallback_is_linear);
+    RUN_TEST(complexity_php_method_returns_are_linear);
 }

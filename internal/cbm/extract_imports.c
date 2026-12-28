@@ -4,7 +4,9 @@
 #include "lang_specs.h"      // CBMLangSpec, CBMEmbeddedLangSpec, cbm_lang_spec, cbm_ts_language
 #include "tree_sitter/api.h" // TSNode, ts_node_*
 #include "foundation/constants.h"
-#include "foundation/compat.h" /* CBM_TLS */
+#include "foundation/compat.h"     /* CBM_TLS */
+#include "foundation/hash_table.h" /* the names a Svelte component declares */
+#include "foundation/mem_core.h"   /* cbm_realloc/cbm_free -- Svelte block scopes */
 #include "extract_node_stack.h"
 #include <stdint.h> // uint32_t
 #include <limits.h>
@@ -13,7 +15,6 @@
 
 /* Local constants for magic number elimination. */
 enum {
-    USE_PREFIX_LEN = 4, /* strlen("use ") */
     MIN_WOLFRAM_CHILDREN = 2,
     /* Nested `#if` branches followed while collecting C includes. */
     C_INCLUDE_NEST_LIMIT = 64,
@@ -28,6 +29,7 @@ static void parse_go_imports(CBMExtractCtx *ctx);
 static void parse_python_imports(CBMExtractCtx *ctx);
 static void parse_es_imports(CBMExtractCtx *ctx);
 static void parse_java_imports(CBMExtractCtx *ctx);
+static void parse_scala_imports(CBMExtractCtx *ctx);
 static void parse_rust_imports(CBMExtractCtx *ctx);
 static void parse_c_imports(CBMExtractCtx *ctx);
 static void parse_ruby_imports(CBMExtractCtx *ctx);
@@ -41,6 +43,7 @@ static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type);
 static void parse_wolfram_imports(CBMExtractCtx *ctx);
 static void parse_php_imports(CBMExtractCtx *ctx);
 static void parse_csharp_imports(CBMExtractCtx *ctx);
+static void parse_visual_basic_imports(CBMExtractCtx *ctx);
 static void parse_spec_imports(CBMExtractCtx *ctx);
 static void parse_hare_imports(CBMExtractCtx *ctx);
 static void parse_pascal_imports(CBMExtractCtx *ctx);
@@ -467,6 +470,51 @@ static void process_py_type_checking_block(CBMExtractCtx *ctx, TSNode if_node) {
     py_drop_rebound_imports(&ctx->result->imports, first, mark, star);
 }
 
+/* An import inside a def body binds a local of that function (#2285): `def f():
+ * from pkg.store import Store; Store().load()`. Record every such import, at
+ * any depth of the body (try/if/with, nested defs), flagged function_scope:
+ * no module-scope import map binds it, and the Python LSP binds it where the
+ * statement stands. A local name a module-level import binds as well stays
+ * unrecorded: every per-name consumer would conflate the two bindings, and
+ * the LSP then binds the function's own import as UNKNOWN (fail closed). An
+ * iterative walk: adversarially deep nesting must not exhaust the stack. */
+static void py_record_function_imports(CBMExtractCtx *ctx) {
+    CBMImportArray *imports = &ctx->result->imports;
+    int module_count = imports->count;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (bool walking = true; walking;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_def = strcmp(ts_node_type(node), "function_definition") == 0;
+        if (is_def) {
+            TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
+            if (!ts_node_is_null(body)) {
+                (void)py_record_subtree_imports(ctx, body);
+            }
+        }
+        if (!is_def && ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (walking && !ts_tree_cursor_goto_next_sibling(&cursor)) {
+            walking = ts_tree_cursor_goto_parent(&cursor);
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    int keep = module_count;
+    for (int i = module_count; i < imports->count; i++) {
+        CBMImport imp = imports->items[i];
+        bool module_bound = false;
+        for (int j = 0; j < module_count && !module_bound; j++) {
+            module_bound = imp.local_name && imports->items[j].local_name &&
+                           strcmp(imp.local_name, imports->items[j].local_name) == 0;
+        }
+        if (!module_bound) {
+            imp.function_scope = true;
+            imports->items[keep++] = imp;
+        }
+    }
+    imports->count = keep;
+}
+
 static void parse_python_imports(CBMExtractCtx *ctx) {
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     if (!ts_tree_cursor_goto_first_child(&cursor)) {
@@ -482,6 +530,7 @@ static void parse_python_imports(CBMExtractCtx *ctx) {
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
+    py_record_function_imports(ctx);
 }
 
 /* A proven same-module function (its OWN_DEF fact and definition), and
@@ -510,6 +559,9 @@ typedef struct {
     PyNsFunction *functions; /* in fact order; scratch, never part of the result */
     int function_count;
     int function_cap;
+    uint32_t *allowed_calls; /* start bytes of the calls py_ns_allowed_call proved */
+    int allowed_call_count;
+    int allowed_call_cap;
 } PyNamespaceBuilder;
 
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -627,6 +679,13 @@ static bool py_ns_push(PyNamespaceBuilder *b, CBMPyNamespaceFact fact) {
 
 static bool py_ns_unknown(PyNamespaceBuilder *b, CBMPyNamespaceUnknownReason reason) {
     return py_ns_push(b, (CBMPyNamespaceFact){.kind = CBM_PY_NS_UNKNOWN, .reason = reason});
+}
+
+/* The reason a statement the facts do not model is unknown: IMPORT for an
+ * import statement they reject (its names are in the import list, with no
+ * import fact), UNSUPPORTED for any other. */
+static CBMPyNamespaceUnknownReason py_ns_rejected_reason(TSNode node) {
+    return py_is_import_node(node) ? CBM_PY_NS_REASON_IMPORT : CBM_PY_NS_REASON_UNSUPPORTED;
 }
 
 static bool py_ns_plain_string(PyNamespaceBuilder *b, TSNode node, const char **text, size_t *len) {
@@ -1013,7 +1072,7 @@ static bool py_ns_type_checking_block(PyNamespaceBuilder *b, TSNode node) {
         int start = b->facts.count;
         if (!py_ns_statement(b, stmt) && !b->failure) {
             b->facts.count = start;
-            if (!py_ns_unknown(b, CBM_PY_NS_REASON_UNSUPPORTED))
+            if (!py_ns_unknown(b, py_ns_rejected_reason(stmt)))
                 return false;
         }
     }
@@ -1486,6 +1545,21 @@ static bool py_ns_call_arguments_safe(PyNamespaceBuilder *b, TSNode args) {
     return true;
 }
 
+static bool py_ns_note_allowed_call(PyNamespaceBuilder *b, uint32_t start) {
+    if (b->allowed_call_count == b->allowed_call_cap) {
+        int cap = b->allowed_call_cap ? b->allowed_call_cap * 2 : 4;
+        uint32_t *items = py_ns_scratch_alloc(b, (size_t)cap * sizeof(*items));
+        if (!items)
+            return false;
+        if (b->allowed_call_count)
+            memcpy(items, b->allowed_calls, (size_t)b->allowed_call_count * sizeof(*items));
+        b->allowed_calls = items;
+        b->allowed_call_cap = cap;
+    }
+    b->allowed_calls[b->allowed_call_count++] = start;
+    return true;
+}
+
 /* True when the top-level call `call` cannot rebind a name of this module's
  * namespace; the submodules its callee imports into the package are then
  * shadowed here. False when it stays a whole-namespace effect. */
@@ -1524,7 +1598,7 @@ static bool py_ns_allowed_call(PyNamespaceBuilder *b, TSNode call) {
                                                 .reason = CBM_PY_NS_REASON_VALUE}))
             return false;
     }
-    return true;
+    return py_ns_note_allowed_call(b, ts_node_start_byte(call));
 }
 
 static bool py_ns_statement(PyNamespaceBuilder *b, TSNode node) {
@@ -1589,6 +1663,1105 @@ static bool py_ns_statement(PyNamespaceBuilder *b, TSNode node) {
     return false;
 }
 
+/* ── Imports that keep their name ─────────────────────────────────────────
+ * An UNKNOWN fact withdraws what the imports before it bound: the statement
+ * may bind any name. Most such statements bind none (`logger = getLogger()`, a
+ * class with a base), so an import is marked SETTLED when nothing in the module
+ * can take its name away. Both must hold:
+ *
+ * 1. The module binds the name once. Every place counts that binds in the
+ *    module's scope, in blocks too: def and class, assignment, for, with and
+ *    except targets, `:=`, match captures, imports, `del x`, and `global x` in a
+ *    function or class. So `try: import a as j` / `except ImportError: import b
+ *    as j` is not settled, nor is a name only one branch of an `if` imports: the
+ *    facts hold no import for it at all.
+ *
+ * 2. No place writes the module's namespace without naming the target.
+ *    The namespace is globals(); locals() and vars() outside functions and
+ *    classes; vars(M); M.__dict__; x.f_globals, x.f_locals, x.__globals__; and a
+ *    name assigned one of these, also by `x or N`. The module object M is
+ *    sys.modules[k], sys.modules.get(k), import_module(k) and __import__(k),
+ *    unless k is a text that names another module (for the last two: k is
+ *    __name__, in a package __package__, or names this one);
+ *    inspect.getmodule(); a name an import of this very module binds, own of
+ *    `import own.sub` too; and a name assigned one of these. A name assigned
+ *    sys.modules, or imported for it, is followed as sys.modules.
+ *    Harmless with the namespace: reading an item, .get .keys .values .items
+ *    .copy, a comparison, iterating, `**`, `%`, f"{N}". Harmless with M: reading an
+ *    attribute, getattr with a text, a comparison. Harmless with both: a call of
+ *    py_settle_readers. Whatever else is done with either is a write, handing it
+ *    to a call included, except to a call py_ns_allowed_call proved. So are exec
+ *    and eval without a namespace of their own, `globals`, `exec` or `eval`
+ *    themselves as a value, `vars` or `locals` given to another name, N, M or
+ *    sys.modules as an attribute, an import that gives one of py_settle_givers
+ *    another name, changing sys.modules as a whole, and a star import in a block.
+ *    One write is harmless: `globals()[name] = v` in the module's own
+ *    `def __getattr__(name)`. Python calls it for a name the module lacks, so
+ *    the name is none of the settled, unless it is called by hand.
+ *
+ * Not counted: `__name__` handed to a call (getLogger(__name__)), a decorator or
+ * a callee of another module that finds this one through sys.modules or is given
+ * it, a loop over its values, getattr(builtins, "globals"), another module's
+ * `pkg.x = y`, the submodule x that `from .x import y` makes an attribute of the
+ * package, and a module __getattr__, which Python asks only for a name that is
+ * not bound.
+ *
+ * Not seen either, with or without the mark:
+ *  - The module a name comes from gives it another value after its def (`f =
+ *    wrap(f)` in m, for `from .m import f`): the import still ends at the def.
+ *  - A module without a statement that withdraws its imports is not looked at.
+ *    What its functions do to them goes unseen there: `global f` with an
+ *    assignment or `del f`, and `own.f = v`.
+ *  - An import under `if TYPE_CHECKING:` wins over an earlier one that runs.
+ *
+ * A literal __all__ is settled in the same way: written by top-level assignments
+ * only, and never handed on or changed through a method. */
+
+/* Sorted (strcmp). */
+static const char *const py_settle_readers[] = {
+    "__import__", "all",       "any",        "bool",    "dict",  "dir",
+    "enumerate",  "frozenset", "getmembers", "hasattr", "id",    "import_module",
+    "isinstance", "iter",      "len",        "list",    "print", "repr",
+    "set",        "sorted",    "str",        "tuple",   "type",
+};
+static const char *const py_settle_read_methods[] = {"copy", "get", "items", "keys", "values"};
+/* What gives the namespace, a module or a way to run code. */
+static const char *const py_settle_givers[] = {
+    "__import__", "eval", "exec", "globals", "import_module", "locals", "vars",
+};
+/* A source without any of these words cannot reach its namespace. */
+static const char *const py_settle_words[] = {
+    "__globals__", "__import__",    "eval",     "exec",      "exec_",
+    "execfile",    "f_globals",     "f_locals", "getmodule", "global",
+    "globals",     "import_module", "locals",   "modules",   "vars",
+};
+#define PY_SETTLE_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+typedef enum { PY_SCOPE_MODULE = 0, PY_SCOPE_CLASS, PY_SCOPE_FUNCTION } PySettleScope;
+
+/* A node on the way from the root to the current one. */
+typedef struct {
+    TSNode node;
+    const char *kind;
+    const char *field;   /* its field in the parent; NULL: none */
+    PySettleScope scope; /* where a name it binds lives */
+    bool top;            /* a statement the facts list one by one */
+    bool lists;          /* its children are such statements */
+    bool capture;        /* every identifier below it is a match capture */
+    unsigned hidden;     /* the py_settle_builtins that are parameters here */
+    PyNsSlice asked;     /* the parameter of the module's __getattr__, in its body */
+} PySettleNode;
+
+typedef struct {
+    const char *name;
+    int bindings;
+    uint32_t last; /* where the last one is */
+    bool other;    /* bound by more than a listed import, def or class */
+} PySettleName;
+
+/* Names that hold the namespace or the module; more of them is a doubt. */
+enum { PY_SETTLE_ALIASES = 32 };
+typedef struct {
+    const char *names[PY_SETTLE_ALIASES];
+    int count;
+} PySettleAliases;
+
+typedef struct {
+    PyNamespaceBuilder *b;
+    PyNsSlice own;
+    bool package;
+    CBMHashTable *index; /* name -> its PySettleName */
+    PySettleName **names;
+    int name_count;
+    int name_cap;
+    PySettleAliases spaces;  /* names that hold the namespace */
+    PySettleAliases modules; /* names that hold the module object */
+    PySettleAliases tables;  /* names that hold sys.modules */
+    PySettleNode *path;
+    int depth;
+    int path_cap;
+    uint32_t star;  /* where the first star import is */
+    bool starred;   /* there is one */
+    bool deep;      /* read expressions and function bodies too */
+    bool doubt;     /* the namespace may be written: nothing is settled */
+    bool all_doubt; /* __all__ may change */
+    bool cached;    /* the module's __getattr__ keeps what it was asked for */
+    bool rekeyed;   /* .. and may be asked for, or keep, another name */
+} PySettle;
+
+static int py_settle_cmp(const void *key, const void *item) {
+    const PyNsSlice *k = (const PyNsSlice *)key;
+    int r = py_ns_slice_cmp(*(const char *const *)item, k->text, k->len);
+    return r < 0 ? 1 : r > 0 ? -1 : 0;
+}
+
+static bool py_settle_in(const char *const *sorted, int count, PyNsSlice s) {
+    return s.text && bsearch(&s, sorted, (size_t)count, sizeof(*sorted), py_settle_cmp) != NULL;
+}
+
+static bool py_settle_kind(const PySettleNode *n, const char *kind) {
+    return strcmp(n->kind, kind) == 0;
+}
+
+static bool py_settle_field(const PySettleNode *n, const char *field) {
+    return n->field && strcmp(n->field, field) == 0;
+}
+
+static const PySettleNode *py_settle_at(const PySettle *s, int up) {
+    return s->depth > up ? &s->path[s->depth - 1 - up] : NULL;
+}
+
+/* The text of an identifier; {NULL, 0} for any other node. */
+static PyNsSlice py_settle_identifier(const PySettle *s, TSNode node) {
+    PyNsSlice t = {NULL, 0};
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "identifier") != 0 ||
+        !py_ns_slice(s->b, node, &t.text, &t.len))
+        return (PyNsSlice){NULL, 0};
+    return t;
+}
+
+static bool py_settle_is(PyNsSlice t, const char *word) {
+    return t.text && py_ns_text_is(t.text, t.len, word);
+}
+
+/* A scratch array with room for one more element; NULL without memory. */
+static void *py_settle_grow(PySettle *s, void *items, int count, int *cap, size_t size) {
+    if (count < *cap)
+        return items;
+    int grown_cap = *cap ? *cap * PAIR_LEN : CBM_SZ_16;
+    void *grown = py_ns_scratch_alloc(s->b, (size_t)grown_cap * size);
+    if (!grown) {
+        s->doubt = true;
+        return NULL;
+    }
+    if (count)
+        memcpy(grown, items, (size_t)count * size);
+    *cap = grown_cap;
+    return grown;
+}
+
+static const char *py_settle_text(PySettle *s, PyNsSlice t) {
+    char *copy = py_ns_scratch_alloc(s->b, t.len + 1);
+    if (!copy) {
+        s->doubt = true;
+        return NULL;
+    }
+    memcpy(copy, t.text, t.len);
+    copy[t.len] = '\0';
+    return copy;
+}
+
+/* The module binds `t`. `other`: not by a listed import, def or class. */
+static void py_settle_bind(PySettle *s, PyNsSlice t, bool other) {
+    char buf[CBM_SZ_256];
+    if (!t.text || !t.len || s->doubt)
+        return;
+    const char *key = buf;
+    if (t.len < sizeof(buf)) {
+        memcpy(buf, t.text, t.len);
+        buf[t.len] = '\0';
+    } else if (!(key = py_settle_text(s, t))) {
+        return;
+    }
+    PySettleName *n = (PySettleName *)cbm_ht_get(s->index, key);
+    if (!n) {
+        n = py_ns_scratch_alloc(s->b, sizeof(*n));
+        const char *own = n ? py_settle_text(s, t) : NULL;
+        PySettleName **names =
+            py_settle_grow(s, s->names, s->name_count, &s->name_cap, sizeof(*s->names));
+        if (!own || !names) {
+            s->doubt = true;
+            return;
+        }
+        *n = (PySettleName){.name = own};
+        s->names = names;
+        s->names[s->name_count++] = n;
+        cbm_ht_set(s->index, own, n);
+    }
+    n->bindings++;
+    n->last = ts_node_start_byte(s->path[s->depth - 1].node);
+    n->other = n->other || other;
+}
+
+enum { PY_SETTLE_PATTERN_DEPTH = 32 };
+
+/* Every name an assignment target binds; items and attributes bind none. */
+static void py_settle_targets(PySettle *s, TSNode node, int depth) {
+    if (ts_node_is_null(node))
+        return;
+    PyNsSlice t = py_settle_identifier(s, node);
+    if (t.text) {
+        py_settle_bind(s, t, true);
+        return;
+    }
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "attribute") == 0 || strcmp(kind, "subscript") == 0)
+        return;
+    if (depth >= PY_SETTLE_PATTERN_DEPTH) {
+        s->doubt = true;
+        return;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && !s->doubt;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(child))
+            py_settle_targets(s, child, depth + 1);
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+static bool py_settle_same(PyNsSlice a, PyNsSlice b) {
+    return a.text && b.text && a.len == b.len && memcmp(a.text, b.text, a.len) == 0;
+}
+
+static bool py_settle_has(const PySettleAliases *a, PyNsSlice t) {
+    for (int i = 0; t.text && i < a->count; i++) {
+        if (py_ns_slice_cmp(a->names[i], t.text, t.len) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void py_settle_alias(PySettle *s, PySettleAliases *a, PyNsSlice t) {
+    if (!t.text || py_settle_has(a, t))
+        return;
+    const char *copy = py_settle_text(s, t);
+    if (a->count == PY_SETTLE_ALIASES)
+        s->doubt = true;
+    else if (copy)
+        a->names[a->count++] = copy;
+}
+
+/* An import binds `local` to `path`, a module or (`member`) what a module holds:
+ * is that this very module? A module own.py that says `import own` means another
+ * one, a package own/__init__.py itself. */
+static void py_settle_note_import(PySettle *s, PyNsSlice path, PyNsSlice local, bool member) {
+    size_t at = path.len;
+    while (at > 0 && path.text[at - 1] != '.')
+        at--;
+    PyNsSlice leaf = {path.text + at, path.len - at};
+    PyNsSlice first = {path.text, local.len};
+    /* `import a.own` binds a; in own/__init__.py `import own.sub` binds own */
+    bool root = at > 0 && local.len < path.len && path.text[local.len] == '.' &&
+                py_settle_same(first, local);
+    if (py_settle_same(root ? local : leaf, s->own) &&
+        (s->package || (!root && (member || at > 0))))
+        py_settle_alias(s, &s->modules, local);
+    if (root || py_settle_same(leaf, local))
+        return;
+    if (py_settle_is(leaf, "modules"))
+        py_settle_alias(s, &s->tables, local);
+    if (py_settle_in(py_settle_givers, PY_SETTLE_COUNT(py_settle_givers), leaf))
+        s->doubt = true;
+}
+
+/* One name of an import statement: `x`, `x as y` (y), `a.b` of a plain import
+ * (a). */
+static void py_settle_import_name(PySettle *s, const PySettleNode *n, TSNode child) {
+    bool plain = py_settle_kind(n, "import_statement");
+    bool alias = strcmp(ts_node_type(child), "aliased_import") == 0;
+    TSNode name = alias ? ts_node_child_by_field_name(child, TS_FIELD("name")) : child;
+    PyNsSlice path;
+    PyNsSlice t;
+    if (!py_ns_slice(s->b, name, &path.text, &path.len) ||
+        !py_ns_slice(s->b, alias ? ts_node_child_by_field_name(child, TS_FIELD("alias")) : child,
+                     &t.text, &t.len)) {
+        s->doubt = true;
+        return;
+    }
+    const char *dot = alias ? NULL : memchr(t.text, '.', t.len);
+    if (dot)
+        t.len = (size_t)(dot - t.text);
+    py_settle_note_import(s, path, t, !plain);
+    py_settle_bind(s, t, plain || !n->top);
+}
+
+static void py_settle_import(PySettle *s, const PySettleNode *n) {
+    TSTreeCursor cursor = ts_tree_cursor_new(n->node);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    while (more && !s->doubt) {
+        const char *field = ts_tree_cursor_current_field_name(&cursor);
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (strcmp(ts_node_type(child), "wildcard_import") == 0) {
+            s->doubt = !n->top;
+            if (!s->starred)
+                s->star = ts_node_start_byte(n->node);
+            s->starred = true;
+        } else if (field && strcmp(field, "name") == 0) {
+            py_settle_import_name(s, n, child);
+        }
+        more = ts_tree_cursor_goto_next_sibling(&cursor);
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+/* The name a parameter binds. */
+static PyNsSlice py_settle_parameter(const PySettle *s, TSNode parameter) {
+    const char *kind = ts_node_type(parameter);
+    if (strcmp(kind, "default_parameter") == 0 || strcmp(kind, "typed_default_parameter") == 0)
+        return py_settle_identifier(s, ts_node_child_by_field_name(parameter, TS_FIELD("name")));
+    return py_settle_identifier(
+        s, strcmp(kind, "typed_parameter") == 0 ? ts_node_named_child(parameter, 0) : parameter);
+}
+
+/* The builtins that give the namespace or run code in it; the last ones are
+ * common names of variables. */
+static const char *const py_settle_builtins[] = {"globals", "exec", "eval", "vars", "locals"};
+enum { PY_SETTLE_VARIABLE_WORDS = 3 };
+
+static int py_settle_builtin_index(PyNsSlice t) {
+    for (int i = 0; t.text && i < PY_SETTLE_COUNT(py_settle_builtins); i++) {
+        if (py_settle_is(t, py_settle_builtins[i]))
+            return i;
+    }
+    return CBM_NOT_FOUND;
+}
+
+/* The first two arguments of a call, or parameters of a function; how many. */
+static int py_settle_first_two(TSNode list, TSNode two[PAIR_LEN]) {
+    int n = 0;
+    two[0] = two[SKIP_ONE] = (TSNode){0};
+    if (ts_node_is_null(list))
+        return 0;
+    TSTreeCursor cursor = ts_tree_cursor_new(list);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    for (; more && n < PAIR_LEN; more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode a = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(a) && strcmp(ts_node_type(a), "comment") != 0)
+            two[n++] = a;
+    }
+    ts_tree_cursor_delete(&cursor);
+    return n;
+}
+
+/* The body `n` of the function `f`: read once what its parameters say. */
+static void py_settle_enter_function(const PySettle *s, const PySettleNode *f, PySettleNode *n) {
+    TSNode all = ts_node_child_by_field_name(f->node, TS_FIELD("parameters"));
+    if (ts_node_is_null(all))
+        return;
+    TSTreeCursor cursor = ts_tree_cursor_new(all);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode parameter = ts_tree_cursor_current_node(&cursor);
+        int i = ts_node_is_named(parameter)
+                    ? py_settle_builtin_index(py_settle_parameter(s, parameter))
+                    : CBM_NOT_FOUND;
+        n->hidden |= i >= 0 ? 1U << i : 0;
+    }
+    ts_tree_cursor_delete(&cursor);
+    TSNode name = ts_node_child_by_field_name(f->node, TS_FIELD("name"));
+    TSNode two[PAIR_LEN];
+    if (s->depth == PAIR_LEN && py_settle_is(py_settle_identifier(s, name), "__getattr__") &&
+        py_settle_first_two(all, two) == SKIP_ONE)
+        n->asked = py_settle_parameter(s, two[0]);
+}
+
+static bool py_settle_push(PySettle *s, const TSTreeCursor *cursor) {
+    PySettleNode *path = py_settle_grow(s, s->path, s->depth, &s->path_cap, sizeof(*s->path));
+    if (!path)
+        return false;
+    s->path = path;
+    PySettleNode n = {.node = ts_tree_cursor_current_node(cursor)};
+    n.kind = ts_node_type(n.node);
+    n.field = ts_tree_cursor_current_field_name(cursor);
+    n.lists = s->depth == 0;
+    if (s->depth > 0) {
+        const PySettleNode *p = &s->path[s->depth - 1];
+        n.scope = p->scope;
+        n.hidden = p->hidden;
+        n.asked = p->asked;
+        if (py_settle_field(&n, "body")) {
+            bool function = py_settle_kind(p, "function_definition") || py_settle_kind(p, "lambda");
+            if (function && s->deep)
+                py_settle_enter_function(s, p, &n);
+            if (function)
+                n.scope = PY_SCOPE_FUNCTION;
+            else if (py_settle_kind(p, "class_definition") && p->scope == PY_SCOPE_MODULE)
+                n.scope = PY_SCOPE_CLASS;
+        }
+        n.top = p->lists || (p->top && py_settle_kind(p, "decorated_definition"));
+        n.lists = p->top && py_settle_field(&n, "consequence") &&
+                  py_settle_kind(p, "if_statement") && py_ns_is_type_checking_if(s->b, p->node);
+        n.capture = p->capture || py_settle_kind(&n, "case_pattern") ||
+                    (py_settle_kind(p, "type_alias_statement") && py_settle_field(&n, "left"));
+    }
+    s->path[s->depth++] = n;
+    return true;
+}
+
+/* Visit the tree in source order; `visit` says whether to go below a node. */
+static void py_settle_walk(PySettle *s, bool (*visit)(PySettle *s)) {
+    TSTreeCursor cursor = ts_tree_cursor_new(s->b->ctx->root);
+    s->depth = 0;
+    bool more = py_settle_push(s, &cursor);
+    while (more && !s->doubt) {
+        if (visit(s) && ts_tree_cursor_goto_first_child(&cursor)) {
+            more = py_settle_push(s, &cursor);
+            continue;
+        }
+        for (;;) {
+            s->depth--;
+            if (ts_tree_cursor_goto_next_sibling(&cursor)) {
+                more = py_settle_push(s, &cursor);
+                break;
+            }
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                more = false;
+                break;
+            }
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+/* The nodes that hold statements or their targets: a walk that needs no
+ * expression goes below these only. */
+static bool py_settle_holds_statements(const PySettleNode *n) {
+    size_t len = strlen(n->kind);
+    return (len > 10 && strcmp(n->kind + len - 10, "_statement") == 0) ||
+           (len > 7 && strcmp(n->kind + len - 7, "_clause") == 0) || n->capture ||
+           py_settle_kind(n, "module") || py_settle_kind(n, "block") ||
+           py_settle_kind(n, "assignment") || py_settle_kind(n, "with_item") ||
+           py_settle_kind(n, "as_pattern") || py_settle_kind(n, "decorated_definition");
+}
+
+/* First walk: count the bindings of every name of the module's scope. */
+static bool py_settle_visit_names(PySettle *s) {
+    const PySettleNode *n = py_settle_at(s, 0);
+    if (n->scope != PY_SCOPE_MODULE) {
+        if (py_settle_kind(n, "global_statement")) {
+            py_settle_targets(s, n->node, 0);
+            py_settle_targets(s, n->node, 0); /* twice: never the only binding */
+        }
+        return s->deep;
+    }
+    bool def = py_settle_kind(n, "function_definition") || py_settle_kind(n, "class_definition");
+    if (def) {
+        TSNode name = ts_node_child_by_field_name(n->node, TS_FIELD("name"));
+        py_settle_bind(s, py_settle_identifier(s, name), !n->top);
+        return s->deep;
+    }
+    if (py_settle_kind(n, "assignment")) {
+        if (!ts_node_is_null(ts_node_child_by_field_name(n->node, TS_FIELD("right"))))
+            py_settle_targets(s, ts_node_child_by_field_name(n->node, TS_FIELD("left")), 0);
+    } else if (py_settle_kind(n, "augmented_assignment") || py_settle_kind(n, "for_statement")) {
+        py_settle_targets(s, ts_node_child_by_field_name(n->node, TS_FIELD("left")), 0);
+    } else if (py_settle_kind(n, "named_expression")) {
+        py_settle_targets(s, ts_node_child_by_field_name(n->node, TS_FIELD("name")), 0);
+    } else if (py_settle_kind(n, "as_pattern_target") || py_settle_kind(n, "delete_statement")) {
+        py_settle_targets(s, n->node, 0);
+    } else if (py_settle_kind(n, "import_statement") ||
+               py_settle_kind(n, "import_from_statement") ||
+               py_settle_kind(n, "future_import_statement")) {
+        py_settle_import(s, n);
+        return false;
+    } else if (n->capture) {
+        py_settle_bind(s, py_settle_identifier(s, n->node), true);
+    }
+    /* `with (open(p) as f):` has its `as` in parentheses or in a tuple */
+    const PySettleNode *p = py_settle_at(s, 1);
+    return s->deep || py_settle_holds_statements(n) || (p && py_settle_kind(p, "with_item"));
+}
+
+/* The arguments of a call: 0, 1 or 2 for more, and the first. */
+static int py_settle_arguments(TSNode call, TSNode *first) {
+    TSNode two[PAIR_LEN];
+    int n = py_settle_first_two(ts_node_child_by_field_name(call, TS_FIELD("arguments")), two);
+    *first = two[0];
+    return n;
+}
+
+/* The last name of a callee: `f`, and `f` of `m.f`. */
+static PyNsSlice py_settle_callee(const PySettle *s, TSNode call) {
+    TSNode f = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    if (!ts_node_is_null(f) && strcmp(ts_node_type(f), "attribute") == 0)
+        f = ts_node_child_by_field_name(f, TS_FIELD("attribute"));
+    return py_settle_identifier(s, f);
+}
+
+/* A builtin a call names: `f`, `builtins.f`. */
+static PyNsSlice py_settle_builtin(const PySettle *s, TSNode call) {
+    TSNode f = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    if (ts_node_is_null(f) || strcmp(ts_node_type(f), "attribute") != 0)
+        return py_settle_identifier(s, f);
+    PyNsSlice of = py_settle_identifier(s, ts_node_child_by_field_name(f, TS_FIELD("object")));
+    return py_settle_is(of, "builtins") || py_settle_is(of, "__builtins__")
+               ? py_settle_callee(s, call)
+               : (PyNsSlice){NULL, 0};
+}
+
+/* sys.modules, also `modules` alone and under another name of sys; not a
+ * member an object calls modules. */
+static bool py_settle_is_sys_modules(const PySettle *s, TSNode node) {
+    if (ts_node_is_null(node))
+        return false;
+    if (strcmp(ts_node_type(node), "attribute") != 0) {
+        PyNsSlice t = py_settle_identifier(s, node);
+        return py_settle_is(t, "modules") || py_settle_has(&s->tables, t);
+    }
+    PyNsSlice of = py_settle_identifier(s, ts_node_child_by_field_name(node, TS_FIELD("object")));
+    return of.text && !py_settle_is(of, "self") && !py_settle_is(of, "cls") &&
+           py_settle_is(
+               py_settle_identifier(s, ts_node_child_by_field_name(node, TS_FIELD("attribute"))),
+               "modules");
+}
+
+/* The same without a doubt: `modules` alone is also some program's own. */
+static bool py_settle_is_surely_sys_modules(const PySettle *s, TSNode node) {
+    if (!py_settle_is_sys_modules(s, node))
+        return false;
+    if (strcmp(ts_node_type(node), "attribute") != 0)
+        return py_settle_has(&s->tables, py_settle_identifier(s, node));
+    PyNsSlice of = py_settle_identifier(s, ts_node_child_by_field_name(node, TS_FIELD("object")));
+    return py_settle_is(of, "sys") || py_settle_is(of, "_sys");
+}
+
+typedef enum { PY_KEY_OTHER = 0, PY_KEY_OWN, PY_KEY_UNKNOWN } PySettleKey;
+
+/* What module the key `node` names: __name__, in a package __package__, and a
+ * text that ends in this module's name or in a dot are its own. */
+static PySettleKey py_settle_key(const PySettle *s, TSNode node) {
+    PyNsSlice key;
+    if (ts_node_is_null(node))
+        return PY_KEY_UNKNOWN;
+    PyNsSlice variable = py_settle_identifier(s, node);
+    if (py_settle_is(variable, "__name__") || (s->package && py_settle_is(variable, "__package__")))
+        return PY_KEY_OWN;
+    if (!py_ns_plain_string(s->b, node, &key.text, &key.len))
+        return PY_KEY_UNKNOWN;
+    size_t at = key.len;
+    while (at > 0 && key.text[at - 1] != '.')
+        at--;
+    PyNsSlice leaf = {key.text + at, key.len - at};
+    return (at > 0 && !leaf.len) || py_settle_same(leaf, s->own) ? PY_KEY_OWN : PY_KEY_OTHER;
+}
+
+/* Whether __import__(node) gives this module: `__import__("own.sub")` gives own. */
+static bool py_settle_imports_own(const PySettle *s, TSNode node) {
+    PyNsSlice key;
+    if (py_settle_key(s, node) == PY_KEY_OWN)
+        return true;
+    if (!s->package || ts_node_is_null(node) ||
+        !py_ns_plain_string(s->b, node, &key.text, &key.len))
+        return false;
+    const char *dot = memchr(key.text, '.', key.len);
+    return dot && py_settle_same((PyNsSlice){key.text, (size_t)(dot - key.text)}, s->own);
+}
+
+/* `sys.modules.<method>(key, ..)`: the method's name, and the key. */
+static PyNsSlice py_settle_modules_method(const PySettle *s, TSNode call, TSNode *key) {
+    TSNode f = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    if (ts_node_is_null(f) || strcmp(ts_node_type(f), "attribute") != 0 ||
+        !py_settle_is_sys_modules(s, ts_node_child_by_field_name(f, TS_FIELD("object"))))
+        return (PyNsSlice){NULL, 0};
+    (void)py_settle_arguments(call, key);
+    return py_settle_callee(s, call);
+}
+
+/* Whether an expression is the module object (the list above). */
+static bool py_settle_is_module(const PySettle *s, TSNode node) {
+    if (ts_node_is_null(node))
+        return false;
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "identifier") == 0)
+        return py_settle_has(&s->modules, py_settle_identifier(s, node));
+    TSNode first = {0};
+    if (strcmp(kind, "call") == 0) {
+        PyNsSlice f = py_settle_callee(s, node);
+        if (py_settle_is(f, "getmodule"))
+            return true;
+        PyNsSlice method = py_settle_modules_method(s, node, &first);
+        if (py_settle_is(method, "get") || py_settle_is(method, "__getitem__"))
+            return py_settle_key(s, first) != PY_KEY_OTHER;
+        bool builtin = py_settle_is(f, "__import__");
+        if ((!builtin && !py_settle_is(f, "import_module")) || !py_settle_arguments(node, &first))
+            return false;
+        return builtin ? py_settle_imports_own(s, first) : py_settle_key(s, first) == PY_KEY_OWN;
+    }
+    return strcmp(kind, "subscript") == 0 &&
+           py_settle_is_sys_modules(s, ts_node_child_by_field_name(node, TS_FIELD("value"))) &&
+           py_settle_key(s, ts_node_child_by_field_name(node, TS_FIELD("subscript"))) !=
+               PY_KEY_OTHER;
+}
+
+/* Whether an expression in `scope` is the module's namespace (the list above). */
+static bool py_settle_is_space(const PySettle *s, TSNode node, PySettleScope scope) {
+    if (ts_node_is_null(node))
+        return false;
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "identifier") == 0)
+        return py_settle_has(&s->spaces, py_settle_identifier(s, node));
+    if (strcmp(kind, "attribute") == 0) {
+        PyNsSlice a =
+            py_settle_identifier(s, ts_node_child_by_field_name(node, TS_FIELD("attribute")));
+        return py_settle_is(a, "f_globals") || py_settle_is(a, "f_locals") ||
+               py_settle_is(a, "__globals__") ||
+               (py_settle_is(a, "__dict__") &&
+                py_settle_is_module(s, ts_node_child_by_field_name(node, TS_FIELD("object"))));
+    }
+    if (strcmp(kind, "call") != 0)
+        return false;
+    PyNsSlice f = py_settle_builtin(s, node);
+    if (py_settle_is(f, "globals"))
+        return true;
+    bool vars = py_settle_is(f, "vars");
+    if (!vars && !py_settle_is(f, "locals"))
+        return false;
+    TSNode first = {0};
+    int args = py_settle_arguments(node, &first);
+    return args == 0 ? scope == PY_SCOPE_MODULE : vars && py_settle_is_module(s, first);
+}
+
+/* An expression that gives one of its parts: `x or y`, `a if c else b`, `(x)`. */
+static bool py_settle_hands_on(const char *kind) {
+    return strcmp(kind, "boolean_operator") == 0 || strcmp(kind, "conditional_expression") == 0 ||
+           strcmp(kind, "parenthesized_expression") == 0;
+}
+
+/* Whether an expression gives the namespace or the module object. Nested too
+ * deep to tell: both. */
+static void py_settle_gives(const PySettle *s, TSNode node, PySettleScope scope, int depth,
+                            bool *space, bool *module) {
+    if (ts_node_is_null(node))
+        return;
+    if (!py_settle_hands_on(ts_node_type(node))) {
+        *space = *space || py_settle_is_space(s, node, scope);
+        *module = *module || py_settle_is_module(s, node);
+        return;
+    }
+    if (depth >= PY_SETTLE_PATTERN_DEPTH) {
+        *space = true;
+        *module = true;
+        return;
+    }
+    uint32_t count = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < count; i++)
+        py_settle_gives(s, ts_node_named_child(node, i), scope, depth + 1, space, module);
+}
+
+/* Second walk: the names that are assigned the namespace or the module. */
+static bool py_settle_visit_aliases(PySettle *s) {
+    const PySettleNode *n = py_settle_at(s, 0);
+    if (py_settle_kind(n, "assignment")) {
+        TSNode right = ts_node_child_by_field_name(n->node, TS_FIELD("right"));
+        PyNsSlice left =
+            py_settle_identifier(s, ts_node_child_by_field_name(n->node, TS_FIELD("left")));
+        bool space = false;
+        bool module = false;
+        py_settle_gives(s, right, n->scope, 0, &space, &module);
+        bool table = py_settle_is_sys_modules(s, right);
+        /* `K.ns`, `self.mods`: an attribute is not followed */
+        bool attribute = !left.text || n->scope == PY_SCOPE_CLASS;
+        s->doubt = s->doubt || (attribute && py_settle_is_surely_sys_modules(s, right)) ||
+                   ((space || module) && n->scope == PY_SCOPE_CLASS);
+        if (space)
+            py_settle_alias(s, &s->spaces, left);
+        if (module)
+            py_settle_alias(s, &s->modules, left);
+        if (table)
+            py_settle_alias(s, &s->tables, left);
+    }
+    return true;
+}
+
+/* Whether the node `up` levels above the current one is stored to or deleted. */
+static bool py_settle_is_target(const PySettle *s, int up) {
+    for (const PySettleNode *p; (p = py_settle_at(s, up + 1)) != NULL; up++) {
+        const PySettleNode *n = py_settle_at(s, up);
+        if (py_settle_kind(p, "assignment") || py_settle_kind(p, "augmented_assignment") ||
+            py_settle_kind(p, "for_statement") || py_settle_kind(p, "for_in_clause"))
+            return py_settle_field(n, "left");
+        if (py_settle_kind(p, "delete_statement") || py_settle_kind(p, "as_pattern_target"))
+            return true;
+        if (!py_settle_kind(p, "pattern_list") && !py_settle_kind(p, "tuple_pattern") &&
+            !py_settle_kind(p, "list_pattern") && !py_settle_kind(p, "list_splat_pattern") &&
+            !py_settle_kind(p, "expression_list"))
+            return false;
+    }
+    return false;
+}
+
+/* An identifier that is read, not a name something is given or a member's. */
+static bool py_settle_is_read(const PySettle *s) {
+    static const char *const names[] = {
+        "aliased_import",    "as_pattern_target", "dotted_name",        "global_statement",
+        "lambda_parameters", "list_pattern",      "list_splat_pattern", "nonlocal_statement",
+        "parameters",        "pattern_list",      "tuple_pattern",      "typed_parameter",
+    };
+    const PySettleNode *n = py_settle_at(s, 0);
+    const PySettleNode *p = py_settle_at(s, 1);
+    if (!p || py_settle_field(n, "name") || py_settle_field(n, "attribute"))
+        return false;
+    /* `x = y` gives x a value; `x |= y` and `x or y` read it */
+    if (py_settle_field(n, "left") &&
+        (py_settle_kind(p, "assignment") || py_settle_kind(p, "for_statement") ||
+         py_settle_kind(p, "for_in_clause")))
+        return false;
+    return !py_settle_in(names, PY_SETTLE_COUNT(names), (PyNsSlice){p->kind, strlen(p->kind)});
+}
+
+/* `getattr(M, "x")` reads; `getattr(N, "update")` and `getattr(M, "__dict__")`
+ * give a way to write. */
+static bool py_settle_getattr_reads(const PySettle *s, TSNode call, bool space) {
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (space || ts_node_is_null(args) || ts_node_named_child_count(args) < PAIR_LEN)
+        return false;
+    PyNsSlice name;
+    if (!py_ns_plain_string(s->b, ts_node_named_child(args, SKIP_ONE), &name.text, &name.len))
+        return false;
+    return !py_settle_is(name, "__dict__") && !py_settle_is(name, "__setattr__") &&
+           !py_settle_is(name, "__delattr__");
+}
+
+/* Whether a call is one of py_settle_readers: a builtin, or inspect's and
+ * importlib's by the last name; any other method is some object's own. */
+static bool py_settle_is_reader(const PySettle *s, TSNode call) {
+    PyNsSlice f = py_settle_builtin(s, call);
+    if (!f.text) {
+        f = py_settle_callee(s, call);
+        return py_settle_is(f, "getmembers") || py_settle_is(f, "import_module");
+    }
+    return py_settle_in(py_settle_readers, PY_SETTLE_COUNT(py_settle_readers), f);
+}
+
+/* An argument of a call that only reads it; `up`: the argument's level. */
+static bool py_settle_read_by_call(const PySettle *s, int up, bool space) {
+    const PySettleNode *call = py_settle_at(s, up + 2);
+    if (!call || !py_settle_kind(call, "call"))
+        return false;
+    if (py_settle_is(py_settle_builtin(s, call->node), "getattr"))
+        return py_settle_getattr_reads(s, call->node, space);
+    if (py_settle_is_reader(s, call->node))
+        return true;
+    if (!space)
+        return false;
+    uint32_t start = ts_node_start_byte(call->node);
+    int lo = 0;
+    int hi = s->b->allowed_call_count - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        if (s->b->allowed_calls[mid] == start)
+            return true;
+        if (s->b->allowed_calls[mid] < start)
+            lo = mid + 1;
+        else
+            hi = mid - 1;
+    }
+    return false;
+}
+
+/* Whether the place the expression `up` levels above stands in only reads it. */
+static bool py_settle_place_reads(const PySettle *s, int up) {
+    static const char *const places[] = {
+        "assert_statement", "binary_operator",      "comparison_operator", "dictionary_splat",
+        "elif_clause",      "expression_statement", "for_in_clause",       "for_statement",
+        "if_clause",        "if_statement",         "interpolation",       "list_splat",
+        "while_statement",
+    };
+    const PySettleNode *p = py_settle_at(s, up + 1);
+    return p &&
+           py_settle_in(places, PY_SETTLE_COUNT(places), (PyNsSlice){p->kind, strlen(p->kind)});
+}
+
+/* Whether the use of the namespace (`space`) or of the module object at the
+ * current node leaves the namespace alone. */
+static bool py_settle_harmless(const PySettle *s, bool space) {
+    if (!space && py_settle_kind(py_settle_at(s, 0), "subscript") && py_settle_is_target(s, 0))
+        return py_settle_at(s, 1) && /* sys.modules[k] = y replaces it */
+               py_settle_kind(py_settle_at(s, 1), "delete_statement");
+    int up = 0; /* the level of the whole value */
+    while (py_settle_at(s, up + 1) && py_settle_hands_on(py_settle_at(s, up + 1)->kind))
+        up++;
+    const PySettleNode *n = py_settle_at(s, up);
+    const PySettleNode *p = py_settle_at(s, up + 1);
+    if (!p)
+        return false;
+    if (py_settle_kind(p, "subscript") && py_settle_field(n, "value"))
+        return !space || !py_settle_is_target(s, up + 1);
+    if (py_settle_kind(p, "attribute")) {
+        if (py_settle_is_target(s, up + 1))
+            return false;
+        const PySettleNode *call = py_settle_at(s, up + 2);
+        PyNsSlice a =
+            py_settle_identifier(s, ts_node_child_by_field_name(p->node, TS_FIELD("attribute")));
+        if (!space)
+            return !py_settle_is(a, "__setattr__") && !py_settle_is(a, "__delattr__");
+        return (call && py_settle_kind(call, "call") && py_settle_field(p, "function") &&
+                py_settle_in(py_settle_read_methods, PY_SETTLE_COUNT(py_settle_read_methods), a));
+    }
+    if (py_settle_kind(p, "call"))
+        return true; /* what is called is neither: `from setuptools import setup` in setup.py */
+    if (py_settle_kind(p, "argument_list"))
+        return py_settle_read_by_call(s, up, space);
+    if (py_settle_kind(p, "assignment")) {
+        const PySettleNode *outer = py_settle_at(s, up + 2);
+        TSNode left = ts_node_child_by_field_name(p->node, TS_FIELD("left"));
+        return py_settle_field(n, "right") && py_settle_identifier(s, left).text && outer &&
+               !py_settle_kind(outer, "assignment"); /* one name: judged where it is used */
+    }
+    return py_settle_place_reads(s, up);
+}
+
+/* Whether __all__ keeps its value at the current mention of it. */
+static bool py_settle_all_kept(const PySettle *s) {
+    const PySettleNode *n = py_settle_at(s, 0);
+    const PySettleNode *p = py_settle_at(s, 1);
+    const PySettleNode *up = py_settle_at(s, 2);
+    if (!p || !up)
+        return false;
+    if (py_settle_kind(p, "dotted_name"))
+        return py_settle_kind(up, "aliased_import"); /* another module's, under another name */
+    if (py_settle_field(n, "left"))
+        return up->top &&
+               (py_settle_kind(p, "assignment") || py_settle_kind(p, "augmented_assignment"));
+    if (py_settle_kind(p, "attribute"))
+        return !py_settle_field(n, "object"); /* m.__all__ is another module's */
+    if (py_settle_kind(p, "subscript"))
+        return py_settle_field(n, "value") && !py_settle_is_target(s, 1);
+    if (py_settle_kind(p, "argument_list"))
+        return py_settle_read_by_call(s, 0, false);
+    return py_settle_place_reads(s, 0);
+}
+
+/* Whether exec or eval gets a namespace of its own: a second argument other
+ * than None. */
+static bool py_settle_runs_apart(const PySettle *s, TSNode call) {
+    TSNode two[PAIR_LEN];
+    if (py_settle_first_two(ts_node_child_by_field_name(call, TS_FIELD("arguments")), two) <
+        PAIR_LEN)
+        return false;
+    TSNode given = two[SKIP_ONE];
+    if (strcmp(ts_node_type(given), "keyword_argument") == 0) {
+        if (!py_settle_is(
+                py_settle_identifier(s, ts_node_child_by_field_name(given, TS_FIELD("name"))),
+                "globals"))
+            return false;
+        given = ts_node_child_by_field_name(given, TS_FIELD("value"));
+    }
+    return !ts_node_is_null(given) && strcmp(ts_node_type(given), "none") != 0 &&
+           strcmp(ts_node_type(given), "list_splat") != 0;
+}
+
+/* A call that writes the namespace by itself. */
+static bool py_settle_call_writes(const PySettle *s, TSNode call) {
+    TSNode first = {0};
+    PyNsSlice f = py_settle_callee(s, call);
+    PyNsSlice builtin = py_settle_builtin(s, call);
+    if (py_settle_is(builtin, "exec") || py_settle_is(builtin, "eval") ||
+        py_settle_is(f, "exec_") || py_settle_is(f, "execfile"))
+        return !py_settle_runs_apart(s, call);
+    PyNsSlice method = py_settle_modules_method(s, call, &first);
+    return py_settle_is(method, "update") ||
+           ((py_settle_is(method, "setdefault") || py_settle_is(method, "__setitem__")) &&
+            py_settle_key(s, first) != PY_KEY_OTHER);
+}
+
+/* `globals`, `exec` or `eval` as a value, `vars` or `locals` given to another
+ * name (both are names of variables, too): `g = globals`. */
+static bool py_settle_builtin_escapes(const PySettle *s) {
+    const PySettleNode *n = py_settle_at(s, 0);
+    int i = py_settle_builtin_index(py_settle_identifier(s, n->node));
+    if (i < 0 || py_settle_field(n, "function") || (n->hidden & (1U << i)))
+        return false;
+    return i < PY_SETTLE_VARIABLE_WORDS ||
+           (py_settle_field(n, "right") && py_settle_kind(py_settle_at(s, 1), "assignment"));
+}
+
+/* Whether the namespace at the current node is the one of `globals()[name] = v`
+ * in the module's own __getattr__(name). */
+static bool py_settle_caches(const PySettle *s) {
+    const PySettleNode *n = py_settle_at(s, 0);
+    const PySettleNode *p = py_settle_at(s, 1);
+    if (!n->asked.text || !p || !py_settle_kind(p, "subscript") || !py_settle_field(p, "left"))
+        return false;
+    return py_settle_same(
+        py_settle_identifier(s, ts_node_child_by_field_name(p->node, TS_FIELD("subscript"))),
+        n->asked);
+}
+
+/* Whether the current identifier gives the parameter of the module's
+ * __getattr__ another value, or uses that function as any other. */
+static bool py_settle_rekeys(const PySettle *s, bool read) {
+    const PySettleNode *n = py_settle_at(s, 0);
+    const PySettleNode *p = py_settle_at(s, 1);
+    PyNsSlice t = py_settle_identifier(s, n->node);
+    if (read && py_settle_is(t, "__getattr__"))
+        return true;
+    if (!py_settle_same(t, n->asked))
+        return false;
+    if (read)
+        return py_settle_kind(p, "augmented_assignment") && py_settle_field(n, "left");
+    return !py_settle_field(n, "attribute") && !py_settle_kind(p, "keyword_argument");
+}
+
+/* Third walk: the first write of the namespace ends it. */
+static bool py_settle_visit_writes(PySettle *s) {
+    const PySettleNode *n = py_settle_at(s, 0);
+    if (py_settle_kind(n, "exec_statement")) {
+        s->doubt = true;
+        return false;
+    }
+    bool identifier = py_settle_kind(n, "identifier");
+    if (py_settle_kind(n, "call")) {
+        if (py_settle_call_writes(s, n->node)) {
+            s->doubt = true;
+            return false;
+        }
+    } else if (identifier) {
+        if (py_settle_is(py_settle_identifier(s, n->node), "__all__"))
+            s->all_doubt = s->all_doubt || !py_settle_all_kept(s);
+        bool read = py_settle_is_read(s);
+        s->rekeyed = s->rekeyed || py_settle_rekeys(s, read);
+        if (!read)
+            return true;
+        if (py_settle_builtin_escapes(s)) {
+            s->doubt = true;
+            return false;
+        }
+    } else if (!py_settle_kind(n, "attribute") && !py_settle_kind(n, "subscript")) {
+        s->rekeyed = s->rekeyed || py_settle_kind(n, "nonlocal_statement");
+        return true;
+    }
+    bool space = py_settle_is_space(s, n->node, n->scope);
+    if (space && py_settle_caches(s))
+        s->cached = true;
+    else if (space || py_settle_is_module(s, n->node))
+        s->doubt = !py_settle_harmless(s, space);
+    return true;
+}
+
+/* What the source's words say: whether an expression or a function body can
+ * matter (py_settle_words, `:=`), and how often it says __all__. */
+static bool py_settle_scan_words(const CBMExtractCtx *ctx, int *all_words) {
+    bool deep = false;
+    const char *p = ctx->source;
+    const char *end = p + ctx->source_len;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        if (c == ':' && p + 1 < end && p[1] == '=')
+            deep = true;
+        if (c != '_' && !isalpha(c)) {
+            p++;
+            continue;
+        }
+        const char *start = p;
+        while (p < end && (*p == '_' || isalnum((unsigned char)*p)))
+            p++;
+        PyNsSlice t = {start, (size_t)(p - start)};
+        deep = deep || py_settle_in(py_settle_words, PY_SETTLE_COUNT(py_settle_words), t);
+        *all_words += py_settle_is(t, "__all__");
+    }
+    return deep;
+}
+
+/* The imports in functions, which the first walk need not see. */
+static void py_settle_function_imports(PySettle *s) {
+    const CBMImportArray *imports = &s->b->ctx->result->imports;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->module_path && imp->local_name)
+            py_settle_note_import(s, (PyNsSlice){imp->module_path, strlen(imp->module_path)},
+                                  (PyNsSlice){imp->local_name, strlen(imp->local_name)}, false);
+    }
+}
+
+/* Whether an UNKNOWN withdraws something, and the number of __all__ facts. */
+static bool py_settle_needed(const CBMPyNamespaceFacts *facts, int *all_facts) {
+    bool bound = false;
+    bool needed = false;
+    for (int i = 0; i < facts->count; i++) {
+        const CBMPyNamespaceFact *f = &facts->items[i];
+        bool all = f->kind == CBM_PY_NS_ALL_SET || f->kind == CBM_PY_NS_ALL_APPEND;
+        *all_facts += all || f->kind == CBM_PY_NS_ALL_UNKNOWN || f->kind == CBM_PY_NS_ALL_DELETE;
+        bound =
+            bound || all || f->kind == CBM_PY_NS_IMPORT_NAME || f->kind == CBM_PY_NS_IMPORT_STAR;
+        needed = needed || (bound && f->kind == CBM_PY_NS_UNKNOWN);
+    }
+    return needed;
+}
+
+/* Whether the module, not its first star import, decides a name: it binds it in
+ * a way the facts do not list, or more than once and again after the star. (Of a
+ * name bound twice before the star the star has the last word.) A later star
+ * uses the same answer, which can only leave out too much. */
+static bool py_settle_beats_star(const PySettle *s, const PySettleName *n) {
+    return n->other || (n->bindings > 1 && n->last > s->star);
+}
+
+/* The names no star import decides. */
+static const char **py_settle_other_names(PySettle *s, int *count) {
+    int n = 0;
+    for (int i = 0; i < s->name_count; i++)
+        n += py_settle_beats_star(s, s->names[i]);
+    *count = 0;
+    const char **out = n ? py_ns_alloc(s->b, (size_t)n * sizeof(*out)) : NULL;
+    for (int i = 0; out && i < s->name_count; i++) {
+        const PySettleName *name = s->names[i];
+        if (!py_settle_beats_star(s, name))
+            continue;
+        out[*count] = py_ns_copy(s->b, name->name, strlen(name->name));
+        if (!out[*count])
+            return NULL;
+        (*count)++;
+    }
+    return out;
+}
+
+static void py_settle_mark(PySettle *s) {
+    CBMPyNamespaceFacts *facts = &s->b->facts;
+    bool listed = false;
+    for (int i = 0; i < facts->count && !s->b->failure; i++) {
+        CBMPyNamespaceFact *f = &facts->items[i];
+        if (f->kind == CBM_PY_NS_IMPORT_NAME) {
+            const PySettleName *n = (const PySettleName *)cbm_ht_get(s->index, f->local_name);
+            if (n && n->bindings == 1)
+                f->flags |= CBM_PY_NS_SETTLED;
+        } else if (f->kind == CBM_PY_NS_IMPORT_STAR) {
+            f->flags |= CBM_PY_NS_SETTLED;
+            if (!listed)
+                f->names = py_settle_other_names(s, &f->name_count);
+            listed = true;
+        } else if ((f->kind == CBM_PY_NS_ALL_SET || f->kind == CBM_PY_NS_ALL_APPEND) &&
+                   !s->all_doubt) {
+            f->flags |= CBM_PY_NS_SETTLED;
+        }
+    }
+}
+
+enum { PY_SETTLE_ALIAS_ROUNDS = 4 };
+
+/* Mark the settled facts of a module whose facts are complete. */
+static void py_settle_facts(PyNamespaceBuilder *b) {
+    PySettle s = {.b = b};
+    int all_facts = 0;
+    int all_words = 0;
+    if (!py_settle_needed(&b->facts, &all_facts) || !b->ctx->result ||
+        !py_ns_own_name(b->ctx->rel_path, &s.own, &s.package))
+        return;
+    s.deep = py_settle_scan_words(b->ctx, &all_words) || all_words > all_facts;
+    s.index = cbm_ht_create(CBM_SZ_64);
+    if (!s.index)
+        return;
+    py_settle_function_imports(&s);
+    py_settle_walk(&s, py_settle_visit_names);
+    s.deep = s.deep || s.modules.count > 0;
+    int before = CBM_NOT_FOUND;
+    for (int round = 0;
+         s.deep && !s.doubt && before != s.spaces.count + s.modules.count + s.tables.count;
+         round++) {
+        before = s.spaces.count + s.modules.count + s.tables.count;
+        py_settle_walk(&s, py_settle_visit_aliases);
+        s.doubt = s.doubt || round == PY_SETTLE_ALIAS_ROUNDS;
+    }
+    if (s.deep && !s.doubt)
+        py_settle_walk(&s, py_settle_visit_writes);
+    s.doubt = s.doubt || (s.cached && s.rekeyed);
+    if (!s.doubt && !b->failure)
+        py_settle_mark(&s);
+    cbm_ht_free(s.index);
+}
+
 CBMPyNamespaceStatus cbm_extract_python_namespace_facts(CBMExtractCtx *ctx) {
     if (!ctx || !ctx->result)
         return CBM_PY_NS_INCOMPLETE;
@@ -1612,13 +2785,15 @@ CBMPyNamespaceStatus cbm_extract_python_namespace_facts(CBMExtractCtx *ctx) {
                 int start = b.facts.count;
                 if (!py_ns_statement(&b, node) && !b.failure) {
                     b.facts.count = start;
-                    py_ns_unknown(&b, CBM_PY_NS_REASON_UNSUPPORTED);
+                    py_ns_unknown(&b, py_ns_rejected_reason(node));
                 }
                 if (b.failure)
                     break;
             } while (ts_tree_cursor_goto_next_sibling(&cursor));
         }
         ts_tree_cursor_delete(&cursor);
+        if (!b.failure)
+            py_settle_facts(&b);
     }
     if (!b.failure && !cbm_py_namespace_facts_valid(&b.facts))
         b.failure = CBM_PY_NS_FAILURE_INVALID_INPUT;
@@ -1742,10 +2917,56 @@ static bool process_es_import_statement(CBMExtractCtx *ctx, TSNode node) {
         }
     }
     if (!found) {
-        CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
+        /* A side-effect import (`import './polyfills'`) binds no name. */
+        CBMImport imp = {
+            .local_name = path_last(a, path), .module_path = path, .local_name_synthesized = true};
         cbm_imports_push(&ctx->result->imports, a, imp);
     }
     return true;
+}
+
+/* The identifier a require call is bound to when no declarator holds the call
+ * itself: a lazy assignment `winston = require('winston')`, or a declarator
+ * over one member `const dns = require('dns').promises`. NULL otherwise. */
+static const char *commonjs_require_bound_name(CBMExtractCtx *ctx, TSNode parent) {
+    if (ts_node_is_null(parent)) {
+        return NULL;
+    }
+    TSNode name = {0};
+    const char *kind = ts_node_type(parent);
+    if (strcmp(kind, "assignment_expression") == 0) {
+        name = ts_node_child_by_field_name(parent, TS_FIELD("left"));
+    } else if (strcmp(kind, "member_expression") == 0) {
+        TSNode declarator = ts_node_parent(parent);
+        if (!ts_node_is_null(declarator) &&
+            strcmp(ts_node_type(declarator), "variable_declarator") == 0) {
+            name = ts_node_child_by_field_name(declarator, TS_FIELD("name"));
+        }
+    }
+    if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0) {
+        return NULL;
+    }
+    return cbm_node_text(ctx->arena, name, ctx->source);
+}
+
+/* #3406: `const { a, b: c } = require('./m')` binds `a` and `c`; `c` keeps the
+ * exported member `b`, as `import { b as c }` does. */
+static void push_commonjs_pattern_imports(CBMExtractCtx *ctx, TSNode pattern, const char *path) {
+    uint32_t n = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode member;
+        TSNode local;
+        if (!cbm_cjs_flat_pattern_entry(ts_node_named_child(pattern, i), &member, &local)) {
+            continue;
+        }
+        CBMImport imp = {
+            .local_name = cbm_node_text(ctx->arena, local, ctx->source),
+            .module_path = path,
+            .member = cbm_node_text(ctx->arena, member, ctx->source),
+            .kind = CBM_IMPORT_KIND_REQUIRE_MEMBER,
+        };
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    }
 }
 
 /* Handle CommonJS `require("path")` call_expression nodes.  The local name
@@ -1805,13 +3026,98 @@ static bool process_commonjs_require(CBMExtractCtx *ctx, TSNode call) {
             local_name = cbm_node_text(a, name_node, ctx->source);
         }
     }
-    if (!local_name) {
+    /* No declarator binds the module (`require('x').y`, a destructuring, a
+     * lazy assignment or a bare side-effect require): the path's last segment
+     * stands in. It is still a real binding when the statement binds exactly
+     * that name (#1128). */
+    bool synthesized = local_name == NULL;
+    if (synthesized) {
         local_name = path_last(a, path);
+        const char *bound = commonjs_require_bound_name(ctx, parent);
+        synthesized = !(bound && local_name && strcmp(bound, local_name) == 0);
     }
 
-    CBMImport imp = {.local_name = local_name, .module_path = path};
+    CBMImport imp = {
+        .local_name = local_name, .module_path = path, .local_name_synthesized = synthesized};
     cbm_imports_push(&ctx->result->imports, a, imp);
+    if (!ts_node_is_null(parent) && cbm_cjs_flat_require_pattern(parent, ctx->source)) {
+        push_commonjs_pattern_imports(ctx, ts_node_child_by_field_name(parent, TS_FIELD("name")),
+                                      path);
+    }
     return true;
+}
+
+/* Re-export: `export { x } from './mod'` / `export * from './mod'`. It carries
+ * a `source` string just like an import and creates the same module
+ * dependency, one row per exported name. A re-export binds no local name in
+ * this file (local_name_synthesized), so no reader treats it as a binding. */
+static void process_es_export_statement(CBMExtractCtx *ctx, TSNode node) {
+    CBMArena *a = ctx->arena;
+    TSNode src = ts_node_child_by_field_name(node, TS_FIELD("source"));
+    if (ts_node_is_null(src)) {
+        return;
+    }
+    char *path = strip_quotes(a, cbm_node_text(a, src, ctx->source));
+    if (!path || !path[0]) {
+        return;
+    }
+    uint32_t nc = ts_node_child_count(node);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode child = ts_node_child(node, i);
+        const char *kind = ts_node_type(child);
+        if (strcmp(kind, "export_clause") == 0) {
+            uint32_t sc = ts_node_child_count(child);
+            for (uint32_t j = 0; j < sc; j++) {
+                TSNode spec = ts_node_child(child, j);
+                if (strcmp(ts_node_type(spec), "export_specifier") != 0) {
+                    continue;
+                }
+                TSNode original = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+                TSNode alias = ts_node_child_by_field_name(spec, TS_FIELD("alias"));
+                if (ts_node_is_null(original)) {
+                    continue;
+                }
+                const char *member = cbm_node_text(a, original, ctx->source);
+                const char *exported =
+                    ts_node_is_null(alias) ? member : cbm_node_text(a, alias, ctx->source);
+                CBMImport imp = {.local_name = exported,
+                                 .module_path = path,
+                                 .member = member,
+                                 .local_name_synthesized = true,
+                                 .reexport = CBM_REEXPORT_NAMED};
+                cbm_imports_push(&ctx->result->imports, a, imp);
+            }
+            return;
+        }
+        if (strcmp(kind, "*") == 0) {
+            CBMImport imp = {.local_name = "*",
+                             .module_path = path,
+                             .local_name_synthesized = true,
+                             .reexport = CBM_REEXPORT_STAR};
+            cbm_imports_push(&ctx->result->imports, a, imp);
+            return;
+        }
+        if (strcmp(kind, "namespace_export") == 0) {
+            /* `export * as ns from './m'` (the `*` sits inside this node):
+             * one name, `ns`, so the module dependency stays and no name of
+             * the module is re-exported. `ns` may be a string name. */
+            TSNode name = ts_node_named_child(child, 0);
+            for (uint32_t j = SKIP_ONE;
+                 !ts_node_is_null(name) && strcmp(ts_node_type(name), "comment") == 0; j++) {
+                name = ts_node_named_child(child, j);
+            }
+            const char *ns =
+                ts_node_is_null(name) ? NULL : strip_quotes(a, cbm_node_text(a, name, ctx->source));
+            if (ns && ns[0]) {
+                CBMImport imp = {.local_name = ns,
+                                 .module_path = path,
+                                 .local_name_synthesized = true,
+                                 .reexport = CBM_REEXPORT_NAMESPACE};
+                cbm_imports_push(&ctx->result->imports, a, imp);
+            }
+            return;
+        }
+    }
 }
 
 static void walk_es_imports(CBMExtractCtx *ctx, TSNode root) {
@@ -1829,18 +3135,7 @@ static void walk_es_imports(CBMExtractCtx *ctx, TSNode root) {
                 push_children = false;
             }
         } else if (strcmp(kind, "export_statement") == 0) {
-            /* Re-export: `export { x } from './mod'` / `export * from './mod'`.
-             * It carries a `source` string just like an import and creates the
-             * same module dependency. */
-            TSNode src = ts_node_child_by_field_name(node, TS_FIELD("source"));
-            if (!ts_node_is_null(src)) {
-                char *path = strip_quotes(ctx->arena, cbm_node_text(ctx->arena, src, ctx->source));
-                if (path && path[0]) {
-                    CBMImport imp = {.local_name = path_last(ctx->arena, path),
-                                     .module_path = path};
-                    cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
-                }
-            }
+            process_es_export_statement(ctx, node);
         } else if (strcmp(kind, "call_expression") == 0) {
             /* CommonJS require() — only consume the node if we recognized
              * it as a require call; otherwise keep traversing the children. */
@@ -1860,7 +3155,13 @@ static void parse_es_imports(CBMExtractCtx *ctx) {
 }
 
 // --- Java imports ---
-// import_declaration -> scoped_identifier
+// import_declaration -> scoped_identifier [ "." asterisk ]
+//
+// A single-type import (`import a.b.C;`) binds its last segment. An on-demand
+// import (`import a.b.*;`, and `import static a.b.C.*;` over a type's static
+// members) binds no name: it opens every name of the package or type, so it
+// is recorded under the local name "*" with the package or type as its path
+// (the open-import key of the declared-type step, type_scope.h).
 
 static void parse_java_imports(CBMExtractCtx *ctx) {
     CBMArena *a = ctx->arena;
@@ -1876,19 +3177,25 @@ static void parse_java_imports(CBMExtractCtx *ctx) {
             continue;
         }
 
-        // Get the full import path (skip "import" and "static" keywords)
+        // The full import path (skip "import" and "static" keywords), and
+        // whether an asterisk follows it.
+        char *path = NULL;
+        bool on_demand = false;
         uint32_t nc = ts_node_child_count(node);
         for (uint32_t j = 0; j < nc; j++) {
             TSNode child = ts_node_child(node, j);
             const char *ck = ts_node_type(child);
-            if (strcmp(ck, "scoped_identifier") == 0 || strcmp(ck, "identifier") == 0) {
-                char *path = cbm_node_text(a, child, ctx->source);
-                if (path && path[0]) {
-                    CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
-                    cbm_imports_push(&ctx->result->imports, a, imp);
-                }
-                break;
+            if (!path && (strcmp(ck, "scoped_identifier") == 0 || strcmp(ck, "identifier") == 0)) {
+                path = cbm_node_text(a, child, ctx->source);
+            } else if (path && strcmp(ck, "asterisk") == 0) {
+                on_demand = true;
             }
+        }
+        if (path && path[0]) {
+            CBMImport imp = {.local_name =
+                                 on_demand ? cbm_arena_strdup(a, "*") : path_last(a, path),
+                             .module_path = path};
+            cbm_imports_push(&ctx->result->imports, a, imp);
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
@@ -1897,9 +3204,134 @@ static void parse_java_imports(CBMExtractCtx *ctx) {
 // --- Rust imports ---
 // use_declaration -> use_list or scoped_use_list
 
-static void parse_rust_imports(CBMExtractCtx *ctx) {
-    CBMArena *a = ctx->arena;
+static TSNode rust_import_field(TSNode node, const char *field) {
+    return ts_node_child_by_field_name(node, field, (uint32_t)strlen(field));
+}
 
+static char *rust_import_node_text_compact(CBMArena *a, TSNode node, const char *source) {
+    if (ts_node_is_null(node)) {
+        return NULL;
+    }
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t end = ts_node_end_byte(node);
+    if (end <= start) {
+        return cbm_arena_strdup(a, "");
+    }
+    char *out = (char *)cbm_arena_alloc(a, (size_t)(end - start) + SKIP_ONE);
+    if (!out) {
+        return NULL;
+    }
+    size_t w = 0;
+    for (uint32_t i = start; i < end; i++) {
+        if (!isspace((unsigned char)source[i])) {
+            out[w++] = source[i];
+        }
+    }
+    out[w] = '\0';
+    return out;
+}
+
+static char *rust_import_join(CBMArena *a, const char *prefix, const char *suffix) {
+    if (!prefix || !prefix[0]) {
+        return cbm_arena_strdup(a, suffix ? suffix : "");
+    }
+    if (!suffix || !suffix[0]) {
+        return cbm_arena_strdup(a, prefix);
+    }
+    return cbm_arena_sprintf(a, "%s::%s", prefix, suffix);
+}
+
+static bool rust_import_exists(const CBMImportArray *imports, const char *local,
+                               const char *module_path) {
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->local_name && imp->module_path && strcmp(imp->local_name, local) == 0 &&
+            strcmp(imp->module_path, module_path) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void rust_import_push(CBMExtractCtx *ctx, const char *full, const char *alias) {
+    static const char self_suffix[] = "::self";
+    CBMArena *a = ctx->arena;
+    if (!full || !full[0]) {
+        return;
+    }
+
+    const char *module_path = full;
+    size_t len = strlen(full);
+    size_t self_len = sizeof(self_suffix) - SKIP_ONE;
+    if (len > self_len && strcmp(full + len - self_len, self_suffix) == 0) {
+        module_path = cbm_arena_strndup(a, full, len - self_len);
+    }
+
+    const char *local = alias && alias[0] ? alias : path_last(a, module_path);
+    if (!local || !local[0]) {
+        return;
+    }
+    bool keyword =
+        strcmp(local, "crate") == 0 || strcmp(local, "super") == 0 || strcmp(local, "self") == 0;
+    if (keyword && (!alias || !alias[0])) {
+        return;
+    }
+    if (rust_import_exists(&ctx->result->imports, local, module_path)) {
+        return;
+    }
+
+    CBMImport imp = {.local_name = local, .module_path = module_path};
+    cbm_imports_push(&ctx->result->imports, a, imp);
+}
+
+static void rust_import_walk(CBMExtractCtx *ctx, TSNode node, const char *prefix) {
+    if (ts_node_is_null(node)) {
+        return;
+    }
+
+    CBMArena *a = ctx->arena;
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "use_list") == 0) {
+        uint32_t count = ts_node_named_child_count(node);
+        for (uint32_t i = 0; i < count; i++) {
+            rust_import_walk(ctx, ts_node_named_child(node, i), prefix);
+        }
+        return;
+    }
+    if (strcmp(kind, "scoped_use_list") == 0) {
+        char *path = rust_import_node_text_compact(a, rust_import_field(node, "path"), ctx->source);
+        char *next_prefix = rust_import_join(a, prefix, path);
+        rust_import_walk(ctx, rust_import_field(node, "list"), next_prefix);
+        return;
+    }
+    if (strcmp(kind, "use_as_clause") == 0) {
+        char *path = rust_import_node_text_compact(a, rust_import_field(node, "path"), ctx->source);
+        char *alias =
+            rust_import_node_text_compact(a, rust_import_field(node, "alias"), ctx->source);
+        char *full = rust_import_join(a, prefix, path);
+        rust_import_push(ctx, full, alias);
+        return;
+    }
+    if (strcmp(kind, "use_wildcard") == 0) {
+        TSNode inner =
+            ts_node_named_child_count(node) > 0 ? ts_node_named_child(node, 0) : (TSNode){0};
+        char *path = rust_import_node_text_compact(a, inner, ctx->source);
+        char *base = rust_import_join(a, prefix, path);
+        char *full =
+            base && base[0] ? cbm_arena_sprintf(a, "%s::*", base) : cbm_arena_strdup(a, "*");
+        rust_import_push(ctx, full, NULL);
+        return;
+    }
+    if (strcmp(kind, "line_comment") == 0 || strcmp(kind, "block_comment") == 0) {
+        return;
+    }
+
+    char *path = rust_import_node_text_compact(a, node, ctx->source);
+    char *full = rust_import_join(a, prefix, path);
+    rust_import_push(ctx, full, NULL);
+}
+
+static void parse_rust_imports(CBMExtractCtx *ctx) {
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     if (!ts_tree_cursor_goto_first_child(&cursor)) {
         ts_tree_cursor_delete(&cursor);
@@ -1911,21 +3343,7 @@ static void parse_rust_imports(CBMExtractCtx *ctx) {
             continue;
         }
 
-        char *full = cbm_node_text(a, node, ctx->source);
-        if (!full) {
-            continue;
-        }
-        // Strip "use " prefix and trailing ";"
-        if (strncmp(full, "use ", USE_PREFIX_LEN) == 0) {
-            full += USE_PREFIX_LEN;
-        }
-        size_t len = strlen(full);
-        if (len > 0 && full[len - SKIP_ONE] == ';') {
-            full[len - SKIP_ONE] = '\0';
-        }
-
-        CBMImport imp = {.local_name = path_last(a, full), .module_path = full};
-        cbm_imports_push(&ctx->result->imports, a, imp);
+        rust_import_walk(ctx, rust_import_field(node, "argument"), "");
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
 }
@@ -2293,8 +3711,245 @@ static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type) {
             continue;
         }
 
+        if (ctx->language == CBM_LANG_SWIFT) {
+            /* Attributes and scoped import kinds precede the actual module path. */
+            TSNode identifier = cbm_find_child_by_kind(node, "identifier");
+            const char *path = ts_node_is_null(identifier)
+                                   ? NULL
+                                   : cbm_node_text(ctx->arena, identifier, ctx->source);
+            if (path && path[0]) {
+                CBMImport imp = {.local_name = path_last(ctx->arena, path), .module_path = path};
+                cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+            }
+            continue;
+        }
         if (!try_generic_path_fields(ctx, node)) {
             generic_import_from_text(ctx, node);
+        }
+    } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    ts_tree_cursor_delete(&cursor);
+}
+
+// --- Scala imports ---
+
+static char *scala_trim_span(CBMArena *a, const char *start, const char *end) {
+    while (start < end && isspace((unsigned char)*start)) {
+        start++;
+    }
+    while (end > start && isspace((unsigned char)end[-1])) {
+        end--;
+    }
+    return cbm_arena_strndup(a, start, (size_t)(end - start));
+}
+
+/* One import statement being read: its start byte, and for a selector group
+ * the names it hides from its wildcard (`{A => _, B => C, _}` hides A and B). */
+typedef struct {
+    uint32_t start_byte;
+    const char **hidden;
+    int hidden_count;
+    int hidden_cap;
+} scala_import_stmt_t;
+
+static void scala_emit_import_vis(CBMExtractCtx *ctx, const scala_import_stmt_t *st,
+                                  const char *path, const char *local, uint8_t vis) {
+    if (!path || !path[0] || !local || !local[0]) {
+        return;
+    }
+    CBMImport imp = {.local_name = cbm_arena_strdup(ctx->arena, local),
+                     .module_path = cbm_arena_strdup(ctx->arena, path),
+                     .start_byte = st ? st->start_byte : 0,
+                     .vis = vis};
+    if (vis == CBM_VIS_OPEN && st && st->hidden_count > 0) {
+        imp.hidden = st->hidden;
+        imp.hidden_count = st->hidden_count;
+    }
+    cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+}
+
+static void scala_emit_import(CBMExtractCtx *ctx, const scala_import_stmt_t *st, const char *path,
+                              const char *local) {
+    uint8_t vis = strcmp(local ? local : "", "*") == 0 ? CBM_VIS_OPEN : CBM_VIS_NAMED;
+    scala_emit_import_vis(ctx, st, path, local, vis);
+}
+
+static void scala_hide(CBMExtractCtx *ctx, scala_import_stmt_t *st, const char *name) {
+    if (!st || !name || !name[0]) {
+        return;
+    }
+    if (st->hidden_count >= st->hidden_cap) {
+        int ncap = st->hidden_cap ? st->hidden_cap * 2 : 4;
+        const char **nh = cbm_arena_alloc(ctx->arena, (size_t)ncap * sizeof(*nh));
+        if (!nh) {
+            return;
+        }
+        if (st->hidden_count) {
+            memcpy(nh, st->hidden, (size_t)st->hidden_count * sizeof(*nh));
+        }
+        st->hidden = nh;
+        st->hidden_cap = ncap;
+    }
+    st->hidden[st->hidden_count++] = name;
+}
+
+/* A selector's name and local name, split at its rename (`A => B`, `A as B`);
+ * false for an empty one. */
+static bool scala_split_selector(CBMExtractCtx *ctx, char *selector, char **name, char **local) {
+    char *rename = strstr(selector, "=>");
+    size_t op_len = 2;
+    if (!rename) {
+        rename = strstr(selector, " as ");
+        op_len = 4;
+    }
+    *name = selector;
+    *local = selector;
+    if (rename) {
+        *local = scala_trim_span(ctx->arena, rename + op_len, selector + strlen(selector));
+        *name = scala_trim_span(ctx->arena, selector, rename);
+    }
+    return (*name)[0] && (*local)[0];
+}
+
+static bool scala_given_selector(const char *selector) {
+    return strncmp(selector, "given", 5) == 0 &&
+           (selector[5] == '\0' || isspace((unsigned char)selector[5]));
+}
+
+/* First pass over a selector group: what it hides from its wildcard. */
+static void scala_collect_hidden(CBMExtractCtx *ctx, scala_import_stmt_t *st, const char *start,
+                                 const char *end) {
+    char *selector = scala_trim_span(ctx->arena, start, end);
+    char *name = NULL;
+    char *local = NULL;
+    if (!selector || !selector[0] || scala_given_selector(selector) || strcmp(selector, "*") == 0 ||
+        strcmp(selector, "_") == 0 || !scala_split_selector(ctx, selector, &name, &local) ||
+        name == local) {
+        return;
+    }
+    scala_hide(ctx, st, name); /* renamed or hidden: not brought by the wildcard */
+}
+
+static void scala_parse_selector(CBMExtractCtx *ctx, const scala_import_stmt_t *st,
+                                 const char *prefix, const char *start, const char *end) {
+    char *selector = scala_trim_span(ctx->arena, start, end);
+    if (!selector || !selector[0] || scala_given_selector(selector)) {
+        return;
+    }
+    if (strcmp(selector, "*") == 0 || strcmp(selector, "_") == 0) {
+        scala_emit_import(ctx, st, prefix, "*");
+        return;
+    }
+
+    char *rename = strstr(selector, "=>");
+    size_t op_len = 2;
+    if (!rename) {
+        rename = strstr(selector, " as ");
+        op_len = 4;
+    }
+    char *name = selector;
+    char *local = selector;
+    if (rename) {
+        local = scala_trim_span(ctx->arena, rename + op_len, selector + strlen(selector));
+        name = scala_trim_span(ctx->arena, selector, rename);
+        if (strcmp(local, "_") == 0 || strcmp(local, "*") == 0) {
+            return; // Scala 2 hidden selector: `Name => _`
+        }
+    }
+    if (!name[0] || !local[0]) {
+        return;
+    }
+    const char *path =
+        prefix && prefix[0] ? cbm_arena_sprintf(ctx->arena, "%s.%s", prefix, name) : name;
+    scala_emit_import(ctx, st, path, local);
+}
+
+static void scala_parse_import_expr(CBMExtractCtx *ctx, uint32_t start_byte, const char *start,
+                                    const char *end) {
+    char *expr = scala_trim_span(ctx->arena, start, end);
+    if (!expr || !expr[0]) {
+        return;
+    }
+    scala_import_stmt_t st = {.start_byte = start_byte};
+    char *open = strchr(expr, '{');
+    char *close = strrchr(expr, '}');
+    if (open && close && close > open) {
+        char *prefix = scala_trim_span(ctx->arena, expr, open);
+        size_t plen = strlen(prefix);
+        while (plen > 0 && (prefix[plen - 1] == '.' || isspace((unsigned char)prefix[plen - 1]))) {
+            prefix[--plen] = '\0';
+        }
+        for (int pass = 0; pass < 2; pass++) { /* what the group hides, then its rows */
+            const char *part = open + 1;
+            for (const char *p = part;; p++) {
+                if (p == close || *p == ',') {
+                    if (pass == 0) {
+                        scala_collect_hidden(ctx, &st, part, p);
+                    } else {
+                        scala_parse_selector(ctx, &st, prefix, part, p);
+                    }
+                    if (p == close) {
+                        break;
+                    }
+                    part = p + 1;
+                }
+            }
+        }
+        return;
+    }
+
+    char *rename = strstr(expr, " as ");
+    if (rename) {
+        char *path = scala_trim_span(ctx->arena, expr, rename);
+        char *local = scala_trim_span(ctx->arena, rename + 4, expr + strlen(expr));
+        scala_emit_import(ctx, &st, path, local);
+        return;
+    }
+    size_t len = strlen(expr);
+    if ((len > 2 && strcmp(expr + len - 2, ".*") == 0) ||
+        (len > 2 && strcmp(expr + len - 2, "._") == 0)) {
+        expr[len - 2] = '\0';
+        scala_emit_import(ctx, &st, expr, "*");
+        return;
+    }
+    if (len > 6 && strcmp(expr + len - 6, ".given") == 0) {
+        expr[len - 6] = '\0';
+        /* givens only: which names it binds is not read here */
+        scala_emit_import_vis(ctx, &st, expr, "*", CBM_VIS_DEFAULT);
+        return;
+    }
+    scala_emit_import(ctx, &st, expr, path_last(ctx->arena, expr));
+}
+
+static void parse_scala_imports(CBMExtractCtx *ctx) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    if (!ts_tree_cursor_goto_first_child(&cursor)) {
+        ts_tree_cursor_delete(&cursor);
+        return;
+    }
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (strcmp(ts_node_type(node), "import_declaration") != 0) {
+            continue;
+        }
+        char *text = cbm_node_text(ctx->arena, node, ctx->source);
+        if (!text || strncmp(text, "import", 6) != 0) {
+            continue;
+        }
+        const char *part = text + 6;
+        int brace_depth = 0;
+        for (const char *p = part;; p++) {
+            if (*p == '{') {
+                brace_depth++;
+            } else if (*p == '}') {
+                brace_depth--;
+            }
+            if (*p == '\0' || (*p == ',' && brace_depth == 0)) {
+                scala_parse_import_expr(ctx, ts_node_start_byte(node), part, p);
+                if (*p == '\0') {
+                    break;
+                }
+                part = p + 1;
+            }
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
@@ -2306,9 +3961,33 @@ static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type) {
 // the keyword token (anon_sym_import), not a statement node — so a generic
 // match on "import" finds nothing.  Descend into import_list (and accept a bare
 // import_header for grammar variants) and reuse the generic path extractors.
+//
+// The header's text runs to the end of the line, comments included
+// (`import a.B // why`): they go, and a run of blanks (`a.B   as  C`) is one.
 static void extract_one_import_header(CBMExtractCtx *ctx, TSNode header) {
-    if (!try_generic_path_fields(ctx, header)) {
-        generic_import_from_text(ctx, header);
+    if (try_generic_path_fields(ctx, header)) {
+        return;
+    }
+    char *text = cbm_node_text(ctx->arena, header, ctx->source);
+    size_t n = 0;
+    for (const char *p = text; p && *p && strncmp(p, "//", 2) != 0; p++) {
+        const char *close = strncmp(p, "/*", 2) == 0 ? strstr(p + 2, "*/") : NULL;
+        bool blank = close || isspace((unsigned char)*p);
+        if (!blank) {
+            text[n++] = *p;
+        } else if (n > 0 && text[n - 1] != ' ') {
+            text[n++] = ' ';
+        }
+        p = close ? close + 1 : p;
+    }
+    while (n > 0 && (text[n - 1] == ' ' || text[n - 1] == ';')) {
+        n--;
+    }
+    if (n > strlen("import ") && strncmp(text, "import ", strlen("import ")) == 0) {
+        text[n] = '\0';
+        text += strlen("import ");
+        CBMImport imp = {.local_name = path_last(ctx->arena, text), .module_path = text};
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
     }
 }
 
@@ -2692,6 +4371,37 @@ static void parse_csharp_imports(CBMExtractCtx *ctx) {
     ts_tree_cursor_delete(&cursor);
 }
 
+// --- VB.NET imports ---
+// `Imports System.Text` and `Imports Col = System.Collections.Generic` are
+// top-level imports_statement nodes with the path in the `namespace` field and
+// the alias, if any, in `alias`. A cursor walks the file's top-level nodes.
+static void parse_visual_basic_imports(CBMExtractCtx *ctx) {
+    CBMArena *a = ctx->arena;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    while (more) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        more = ts_tree_cursor_goto_next_sibling(&cursor);
+        if (strcmp(ts_node_type(node), "imports_statement") != 0) {
+            continue;
+        }
+        TSNode path_node = ts_node_child_by_field_name(node, TS_FIELD("namespace"));
+        if (ts_node_is_null(path_node)) {
+            continue;
+        }
+        char *path = cbm_node_text(a, path_node, ctx->source);
+        if (!path || !path[0]) {
+            continue;
+        }
+        TSNode alias = ts_node_child_by_field_name(node, TS_FIELD("alias"));
+        const char *local =
+            ts_node_is_null(alias) ? path_last(a, path) : cbm_node_text(a, alias, ctx->source);
+        CBMImport imp = {.local_name = local, .module_path = path};
+        cbm_imports_push(&ctx->result->imports, a, imp);
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
 // --- Generic spec-driven imports ---
 // For grammar-only languages that have no dedicated parser above, consume the
 // `import_node_types` declared in the language's CBMLangSpec.  Each root-level
@@ -2729,8 +4439,13 @@ static void parse_spec_imports(CBMExtractCtx *ctx) {
         if (!spec_type_matches(spec->import_node_types, kind)) {
             continue;
         }
+        int first = ctx->result->imports.count;
         if (!try_generic_path_fields(ctx, node)) {
             generic_import_from_text(ctx, node);
+        }
+        /* the statement every row came from (CBMImport.start_byte) */
+        for (int i = first; i < ctx->result->imports.count; i++) {
+            ctx->result->imports.items[i].start_byte = ts_node_start_byte(node);
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
@@ -2748,46 +4463,6 @@ static void parse_spec_imports(CBMExtractCtx *ctx) {
 // resolved through cbm_ts_language(spec->embedded_language), the same hook
 // that the main parser uses.  Adding another host language is a one-line
 // declaration in lang_specs.c.
-
-typedef struct {
-    TSNode script;
-    TSNode content;
-} CBMEmbeddedBlock;
-
-static void embedded_collect_content_nodes(TSNode root, const CBMEmbeddedLangSpec *spec,
-                                           CBMEmbeddedBlock *out, int *out_count, int max_out) {
-    /* Iterative DFS so deeply-nested script blocks are still found.  Cap the
-     * stack to a sane bound (host grammars do not have million-deep markup
-     * trees) — no need to introduce TSNodeStack here. */
-    enum { EMBED_STACK_CAP = 1024 };
-    TSNode stack[EMBED_STACK_CAP];
-    int top = 0;
-    stack[top++] = root;
-    while (top > 0 && *out_count < max_out) {
-        TSNode node = stack[--top];
-        const char *kind = ts_node_type(node);
-        if (strcmp(kind, spec->script_node_type) == 0) {
-            uint32_t cc = ts_node_child_count(node);
-            for (uint32_t k = 0; k < cc; k++) {
-                TSNode c = ts_node_child(node, k);
-                if (strcmp(ts_node_type(c), spec->content_node_type) == 0) {
-                    out[*out_count] = (CBMEmbeddedBlock){.script = node, .content = c};
-                    (*out_count)++;
-                    if (*out_count >= max_out) {
-                        return;
-                    }
-                    break; /* one content node per script element */
-                }
-            }
-            /* Do not descend into <script>'s children — content already taken. */
-            continue;
-        }
-        uint32_t count = ts_node_child_count(node);
-        for (int i = (int)count - 1; i >= 0 && top < EMBED_STACK_CAP; i--) {
-            stack[top++] = ts_node_child(node, (uint32_t)i);
-        }
-    }
-}
 
 static bool ascii_trimmed_equals(const char *value, const char *expected) {
     if (!value || !expected) {
@@ -2866,29 +4541,36 @@ static bool apply_script_attribute(CBMExtractCtx *ctx, TSNode attribute, CBMLang
  * whether and how an inline program is parsed off the <script> start tag.
  * *language enters holding the spec row's default and leaves holding the
  * grammar to parse with; an attribute-free block (Astro's frontmatter fence)
- * keeps the row's language rather than falling through to JavaScript. */
+ * keeps the row's language rather than falling through to JavaScript.
+ * Pre-order cursor walk that does not descend into an attribute: no
+ * pending-node stack, so a start tag with many attributes is still read in
+ * full instead of dropping the block (#2388). */
 static bool script_embedded_language(CBMExtractCtx *ctx, TSNode script, CBMLanguage *language) {
-    enum { SCRIPT_ATTR_STACK_CAP = 128 };
-    TSNode stack[SCRIPT_ATTR_STACK_CAP];
-    int top = 0;
-    stack[top++] = script;
-    while (top > 0) {
-        TSNode node = stack[--top];
-        if (strcmp(ts_node_type(node), "attribute") == 0) {
-            if (!apply_script_attribute(ctx, node, language)) {
-                return false;
-            }
+    TSTreeCursor cursor = ts_tree_cursor_new(script);
+    bool parse = true;
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_attribute = ts_node_is_named(node) && strcmp(ts_node_type(node), "attribute") == 0;
+        if (is_attribute && !apply_script_attribute(ctx, node, language)) {
+            parse = false;
+            break;
+        }
+        if (!is_attribute && ts_tree_cursor_goto_first_child(&cursor)) {
             continue;
         }
-        uint32_t count = ts_node_named_child_count(node);
-        if ((int)count > SCRIPT_ATTR_STACK_CAP - top) {
-            return false;
+        bool done = false;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                done = true;
+                break;
+            }
         }
-        for (int i = (int)count - 1; i >= 0; i--) {
-            stack[top++] = ts_node_named_child(node, (uint32_t)i);
+        if (done) {
+            break;
         }
     }
-    return true;
+    ts_tree_cursor_delete(&cursor);
+    return parse;
 }
 
 /* CFML's <cfscript> carries no attributes and its embedded language is fixed
@@ -2898,17 +4580,17 @@ static bool markup_script_host(CBMLanguage language) {
            language == CBM_LANG_ASTRO;
 }
 
-static void parse_one_embedded_block(CBMExtractCtx *ctx, const CBMEmbeddedBlock *block,
+static void parse_one_embedded_block(CBMExtractCtx *ctx, TSNode content,
                                      CBMLanguage embedded_language) {
     const TSLanguage *language = cbm_ts_language(embedded_language);
     if (!language || ctx->source_len < 0) {
         return;
     }
     TSRange range = {
-        .start_point = ts_node_start_point(block->content),
-        .end_point = ts_node_end_point(block->content),
-        .start_byte = ts_node_start_byte(block->content),
-        .end_byte = ts_node_end_byte(block->content),
+        .start_point = ts_node_start_point(content),
+        .end_point = ts_node_end_point(content),
+        .start_byte = ts_node_start_byte(content),
+        .end_byte = ts_node_end_byte(content),
     };
     if (range.end_byte <= range.start_byte || range.end_byte > (uint32_t)ctx->source_len) {
         return;
@@ -2954,24 +4636,671 @@ static void parse_one_embedded_block(CBMExtractCtx *ctx, const CBMEmbeddedBlock 
     ts_parser_delete(parser);
 }
 
+/* The void-tag production hides its name in the bytes after <cf. */
+static bool cfml_template_prefix(CBMExtractCtx *ctx, TSNode prefix, uint32_t limit) {
+    if (ts_node_is_null(prefix) || ts_node_is_missing(prefix) ||
+        strcmp(ts_node_type(prefix), "<cf") != 0) {
+        return false;
+    }
+    uint32_t start = ts_node_end_byte(prefix);
+    uint32_t end = start;
+    while (end < limit && !isspace((unsigned char)ctx->source[end]) && ctx->source[end] != '/' &&
+           ctx->source[end] != '>') {
+        end++;
+    }
+    if (end - start != sizeof("include") - 1 && end - start != sizeof("module") - 1) {
+        return false;
+    }
+    const char *text = cbm_arena_strndup(ctx->arena, ctx->source + start, end - start);
+    return ascii_trimmed_equals(text, "include") || ascii_trimmed_equals(text, "module");
+}
+
+static bool cfml_template_tag(CBMExtractCtx *ctx, TSNode node) {
+    TSNode name = cbm_find_child_by_kind(node, "cf_tag_name");
+    if (!ts_node_is_null(name)) {
+        const char *text = cbm_node_text(ctx->arena, name, ctx->source);
+        return ascii_trimmed_equals(text, "include") || ascii_trimmed_equals(text, "module");
+    }
+    return cfml_template_prefix(ctx, ts_node_child(node, 0), ts_node_end_byte(node));
+}
+
+/* The grammar splits an escaped single quote across the value boundary.
+ * Continue after the split pair, stopping at the surrounding markup. */
+static uint32_t cfml_single_quote_end(const char *source, uint32_t end, uint32_t limit) {
+    for (uint32_t i = end + SKIP_ONE; i < limit; i++) {
+        if (source[i] == '<' || source[i] == '>') {
+            break;
+        }
+        if (source[i] == '\'') {
+            if (i + SKIP_ONE < limit && source[i + SKIP_ONE] == '\'') {
+                i++;
+                continue;
+            }
+            uint32_t next = i + SKIP_ONE;
+            if (next < limit && (isspace((unsigned char)source[next]) || source[next] == '/' ||
+                                 source[next] == '>')) {
+                return next;
+            }
+            break;
+        }
+    }
+    return 0;
+}
+
+/* CFML doubles the surrounding quote to spell a literal quote. Leave
+ * interpolated values intact for the path rule to decline. */
+static char *cfml_template_path(CBMExtractCtx *ctx, TSNode value, bool recover_only) {
+    if (strcmp(ts_node_type(value), "quoted_cf_attribute_value") != 0) {
+        return recover_only ? NULL : cbm_node_text(ctx->arena, value, ctx->source);
+    }
+    uint32_t start = ts_node_start_byte(value);
+    uint32_t end = ts_node_end_byte(value);
+    uint32_t limit = (uint32_t)ctx->source_len;
+    if (end - start < PAIR_LEN || end > limit) {
+        return NULL;
+    }
+    char quote = ctx->source[start];
+    if (quote == '\'' && end < limit && ctx->source[end] == '\'' &&
+        ctx->source[end - SKIP_ONE] == '\'') {
+        end = cfml_single_quote_end(ctx->source, end, limit);
+        if (end == 0) {
+            return NULL;
+        }
+    } else if (recover_only) {
+        return NULL;
+    }
+    if ((quote != '\'' && quote != '"') || ctx->source[end - SKIP_ONE] != quote) {
+        return NULL;
+    }
+    char *path =
+        cbm_arena_strndup(ctx->arena, ctx->source + start + SKIP_ONE, end - start - PAIR_LEN);
+    if (!path) {
+        return NULL;
+    }
+    if (!ts_node_is_null(cbm_find_child_by_kind(value, "hash_expression"))) {
+        return path;
+    }
+    char *out = path;
+    for (const char *in = path; *in; in++) {
+        if (*in == quote && in[1] == quote) {
+            in++;
+        }
+        *out++ = *in;
+    }
+    *out = '\0';
+    return path;
+}
+
+/* Like extract_cfml_function_tag, find the value through the attribute name.
+ * Keep the entire value so interpolated templates reach the path rule too. */
+static bool cfml_record_template_attribute(CBMExtractCtx *ctx, TSNode attr, uint32_t tag_start,
+                                           bool recover_only) {
+    TSNode name = cbm_find_child_by_kind(attr, "cf_attribute_name");
+    if (ts_node_is_null(name) ||
+        !ascii_trimmed_equals(cbm_node_text(ctx->arena, name, ctx->source), "template")) {
+        return false;
+    }
+    TSNode value = cbm_find_child_by_kind(attr, "quoted_cf_attribute_value");
+    if (ts_node_is_null(value)) {
+        value = cbm_find_child_by_kind(attr, "cf_attribute_value");
+    }
+    if (!ts_node_is_null(value)) {
+        const char *path = cfml_template_path(ctx, value, recover_only);
+        if (path && path[0]) {
+            CBMImport imp = {
+                .module_path = path, .start_byte = tag_start, .kind = CBM_IMPORT_KIND_TEMPLATE};
+            cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+        }
+    }
+    return true;
+}
+
+static void cfml_record_template(CBMExtractCtx *ctx, TSNode tag) {
+    uint32_t count = ts_node_named_child_count(tag);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode attr = ts_node_named_child(tag, i);
+        const char *kind = ts_node_type(attr);
+        /* A generic start tag wraps each attribute separately. */
+        if (strcmp(kind, "cf_tag_attributes") == 0) {
+            attr = cbm_find_child_by_kind(attr, "cf_attribute");
+        } else if (strcmp(kind, "cf_attribute") != 0) {
+            continue;
+        }
+        if (!ts_node_is_null(attr) &&
+            cfml_record_template_attribute(ctx, attr, ts_node_start_byte(tag), false)) {
+            return;
+        }
+    }
+}
+
+/* A void include with the split quote can leave its attributes in ERROR.
+ * Use only a template attribute directly following its own tag prefix. */
+static void cfml_recover_template(CBMExtractCtx *ctx, TSNode attr) {
+    TSNode prefix = ts_node_prev_sibling(attr);
+    while (!ts_node_is_null(prefix) && strcmp(ts_node_type(prefix), "cf_attribute") == 0) {
+        prefix = ts_node_prev_sibling(prefix);
+    }
+    if (cfml_template_prefix(ctx, prefix, ts_node_start_byte(attr))) {
+        cfml_record_template_attribute(ctx, attr, ts_node_start_byte(prefix), true);
+    }
+}
+
+/* Includes in conditional and custom-tag bodies are imports too, so walk
+ * the whole tree rather than the root children used by parse_spec_imports. */
+static void parse_cfml_imports(CBMExtractCtx *ctx) {
+    const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (spec_type_matches(spec->import_node_types, ts_node_type(node)) &&
+            cfml_template_tag(ctx, node)) {
+            cfml_record_template(ctx, node);
+        } else if (strcmp(ts_node_type(node), "cf_attribute") == 0 &&
+                   ts_node_is_error(ts_node_parent(node))) {
+            cfml_recover_template(ctx, node);
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return;
+            }
+        }
+    }
+}
+
+/* Parse the first content node of one script element, unless its tag rules
+ * inline extraction out. */
+static void parse_script_element(CBMExtractCtx *ctx, const CBMEmbeddedLangSpec *spec,
+                                 TSNode script) {
+    uint32_t cc = ts_node_child_count(script);
+    for (uint32_t k = 0; k < cc; k++) {
+        TSNode c = ts_node_child(script, k);
+        if (strcmp(ts_node_type(c), spec->content_node_type) != 0) {
+            continue;
+        }
+        CBMLanguage embedded_language = spec->embedded_language;
+        if (markup_script_host(ctx->language) &&
+            !script_embedded_language(ctx, script, &embedded_language)) {
+            return;
+        }
+        parse_one_embedded_block(ctx, c, embedded_language);
+        return; /* one content node per script element */
+    }
+}
+
+/* Iterative pre-order cursor walk: no pending-node stack and no block cap, so
+ * neither a wide page nor a run of data or template blocks ahead of the
+ * programs drops a block, and deep nesting cannot exhaust the C stack
+ * (#2388). Each block is filtered and parsed as it is found, in source
+ * order. */
+static void parse_embedded_blocks(CBMExtractCtx *ctx, const CBMEmbeddedLangSpec *spec) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_script = strcmp(ts_node_type(node), spec->script_node_type) == 0;
+        if (is_script) {
+            parse_script_element(ctx, spec, node);
+        }
+        /* Do not descend into <script>'s children: content already taken. */
+        if (!is_script && ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return;
+            }
+        }
+    }
+}
+
+/* Names the enclosing Svelte blocks bind, innermost last. A markup expression
+ * reads them as free identifiers, which must not bind to a definition of the
+ * same name elsewhere. */
+typedef struct {
+    const char **names;
+    int count;
+    int cap;
+} svelte_scope_t;
+
+/* A scope that ends when the walk leaves the node at `depth`. */
+typedef struct {
+    uint32_t depth;
+    int mark; /* names.count before the scope's names */
+} svelte_mark_t;
+
+typedef struct {
+    svelte_scope_t names;
+    svelte_mark_t *marks;
+    int mark_count;
+    int mark_cap;
+    /* What the component's <script> blocks declare at their top level or
+     * import (svelte_component_names); NULL when it could not be built. */
+    CBMHashTable *declared;
+    /* A scope could not grow: from here on no name counts as bound and every
+     * usage passes, so a lost name or a lost scope end never drops one. */
+    bool failed;
+} svelte_binders_t;
+
+static bool svelte_ident_start(char c) {
+    return isalpha((unsigned char)c) || c == '_' || c == '$';
+}
+
+static void svelte_bind_name(CBMExtractCtx *ctx, svelte_binders_t *sb, const char *start,
+                             size_t len) {
+    if (sb->names.count == sb->names.cap) {
+        int cap = sb->names.cap ? sb->names.cap * PAIR_LEN : CBM_SZ_32;
+        const char **grown = cbm_realloc(CBM_MEM_CLASS_EXTRACT, (void *)sb->names.names,
+                                         (size_t)cap * sizeof(const char *));
+        if (!grown) {
+            sb->failed = true;
+            return;
+        }
+        sb->names.names = grown;
+        sb->names.cap = cap;
+    }
+    const char *name = cbm_arena_strndup(ctx->arena, start, len);
+    if (!name) {
+        sb->failed = true;
+        return;
+    }
+    sb->names.names[sb->names.count++] = name;
+}
+
+/* Bind the identifiers of a binding pattern written in a block tag: `it`,
+ * `{ a, b }, i`, `[x, y]`. What follows a top-level `(` is an {#each} key
+ * expression, which reads names rather than binds them; a name after `.` is a
+ * property. */
+static void svelte_bind_pattern(CBMExtractCtx *ctx, svelte_binders_t *sb, const char *text) {
+    int nest = 0;
+    for (const char *c = text; *c;) {
+        if (*c == '{' || *c == '[') {
+            nest++;
+        } else if (*c == '}' || *c == ']') {
+            nest--;
+        } else if (*c == '(' && nest <= 0) {
+            return;
+        }
+        if (svelte_ident_start(*c) &&
+            (c == text || (c[-1] != '.' && !isalnum((unsigned char)c[-1])))) {
+            const char *e = c;
+            while (isalnum((unsigned char)*e) || *e == '_' || *e == '$') {
+                e++;
+            }
+            svelte_bind_name(ctx, sb, c, (size_t)(e - c));
+            c = e;
+            continue;
+        }
+        c++;
+    }
+}
+
+static void svelte_push_mark(svelte_binders_t *sb, uint32_t depth, int mark) {
+    if (sb->mark_count == sb->mark_cap) {
+        int cap = sb->mark_cap ? sb->mark_cap * PAIR_LEN : CBM_SZ_32;
+        svelte_mark_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_EXTRACT, sb->marks, (size_t)cap * sizeof(svelte_mark_t));
+        if (!grown) {
+            sb->failed = true;
+            return;
+        }
+        sb->marks = grown;
+        sb->mark_cap = cap;
+    }
+    sb->marks[sb->mark_count++] = (svelte_mark_t){depth, mark};
+}
+
+/* Drop the scopes opened by the node at `depth` and by its descendants. */
+static void svelte_pop_scopes(svelte_binders_t *sb, uint32_t depth) {
+    while (sb->mark_count > 0 && sb->marks[sb->mark_count - 1].depth >= depth) {
+        sb->names.count = sb->marks[--sb->mark_count].mark;
+    }
+}
+
+static bool svelte_is_bound(const svelte_binders_t *sb, const char *name) {
+    if (!name || sb->failed) {
+        return false;
+    }
+    size_t root = strcspn(name, ".:");
+    for (int i = 0; i < sb->names.count; i++) {
+        if (strlen(sb->names.names[i]) == root && strncmp(sb->names.names[i], name, root) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Add `name` to the table; false when the table could not take it. */
+static bool svelte_declare(CBMHashTable *names, const char *name) {
+    cbm_ht_set(names, name, (void *)name);
+    return cbm_ht_has(names, name);
+}
+
+/* The names a component's markup reaches by name: what its <script> blocks
+ * declare at their top level (`let`/`const`, `export let` props, `$props()`
+ * destructuring, functions, classes: the definitions whose QN is the
+ * component's symbol scope plus the name) and the names its imports bind.
+ * The scope is the module QN without a last `index` segment: a definition in
+ * `routes/index.svelte` is named proj.routes.color, its module
+ * proj.routes.index (cbm_fqn_compute). `import './theme'` binds no name; its
+ * local name is synthesized. Built once per component, before the walk; NULL,
+ * so that every usage passes, when it could not be built whole. */
+static CBMHashTable *svelte_component_names(const CBMExtractCtx *ctx) {
+    const CBMFileResult *r = ctx->result;
+    const char *scope = cbm_fqn_symbol_scope(ctx->arena, ctx->project, ctx->rel_path);
+    size_t slen = scope ? strlen(scope) : 0;
+    CBMHashTable *names = slen > 0 ? cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, CBM_SZ_64) : NULL;
+    if (!names) {
+        return NULL;
+    }
+    bool whole = true;
+    for (int i = 0; whole && i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        const char *qn = d->qualified_name;
+        if (d->name && qn && !d->parent_class && strncmp(qn, scope, slen) == 0 && qn[slen] == '.' &&
+            strcmp(qn + slen + SKIP_ONE, d->name) == 0) {
+            whole = svelte_declare(names, d->name);
+        }
+    }
+    for (int i = 0; whole && i < r->imports.count; i++) {
+        const CBMImport *imp = &r->imports.items[i];
+        if (imp->local_name && imp->local_name[0] && !imp->local_name_synthesized) {
+            whole = svelte_declare(names, imp->local_name);
+        }
+    }
+    if (!whole) {
+        cbm_ht_free(names);
+        return NULL;
+    }
+    return names;
+}
+
+/* Does a markup usage name something its component declares or imports?
+ * TypeScript usages are single identifiers (is_reference_node in
+ * extract_usages.c), so `{user.name}` arrives as `user` and `name`, each
+ * decided on its own: a member name passes only when the component has a
+ * name of that spelling.
+ * Without a name table, or after a failed allocation, every usage passes. */
+static bool svelte_is_declared(const svelte_binders_t *sb, const char *ref) {
+    if (!sb->declared || sb->failed) {
+        return true;
+    }
+    return ref && cbm_ht_has(sb->declared, ref);
+}
+
+/* Parse one markup expression as TypeScript (JavaScript parses unchanged) and
+ * extract its calls and usages, sourced to the component like a call at the
+ * top level of its <script>. A fresh parse per expression: the pieces are not
+ * one program. What the expression reads from an enclosing block's binding is
+ * dropped again, and so is a usage of a name the component neither declares
+ * nor imports: its script locals and props are visible to its own markup only,
+ * so such a name stays unresolved instead of binding a same-named local of
+ * another file. */
+static void parse_markup_expression(CBMExtractCtx *ctx, TSParser *parser, TSNode raw,
+                                    const svelte_binders_t *sb) {
+    TSRange range = {
+        .start_point = ts_node_start_point(raw),
+        .end_point = ts_node_end_point(raw),
+        .start_byte = ts_node_start_byte(raw),
+        .end_byte = ts_node_end_byte(raw),
+    };
+    if (range.end_byte <= range.start_byte || range.end_byte > (uint32_t)ctx->source_len ||
+        !ts_parser_set_included_ranges(parser, &range, 1)) {
+        return;
+    }
+    TSTree *tree = ts_parser_parse_string(parser, NULL, ctx->source, (uint32_t)ctx->source_len);
+    if (!tree) {
+        return;
+    }
+    CBMExtractCtx sub_ctx = {
+        .arena = ctx->arena,
+        .result = ctx->result,
+        .source = ctx->source,
+        .source_len = ctx->source_len,
+        .language = CBM_LANG_TYPESCRIPT,
+        .project = ctx->project,
+        .rel_path = ctx->rel_path,
+        .module_qn = ctx->module_qn,
+        .root = ts_tree_root_node(tree),
+        .macro_table = ctx->macro_table,
+        .return_type_table = ctx->return_type_table,
+    };
+    int calls0 = ctx->result->calls.count;
+    int usages0 = ctx->result->usages.count;
+    int rw0 = ctx->result->rw.count;
+    cbm_extract_unified(&sub_ctx);
+    ts_tree_delete(tree);
+    CBMFileResult *r = ctx->result;
+    int n = usages0;
+    for (int i = usages0; i < r->usages.count; i++) {
+        const char *ref = r->usages.items[i].ref_name;
+        if (!svelte_is_bound(sb, ref) && svelte_is_declared(sb, ref)) {
+            r->usages.items[n++] = r->usages.items[i];
+        }
+    }
+    r->usages.count = n;
+    if (sb->names.count == 0) {
+        return;
+    }
+    n = calls0;
+    for (int i = calls0; i < r->calls.count; i++) {
+        if (!svelte_is_bound(sb, r->calls.items[i].callee_name)) {
+            r->calls.items[n++] = r->calls.items[i];
+        }
+    }
+    r->calls.count = n;
+    n = rw0;
+    for (int i = rw0; i < r->rw.count; i++) {
+        if (!svelte_is_bound(sb, r->rw.items[i].var_name)) {
+            r->rw.items[n++] = r->rw.items[i];
+        }
+    }
+    r->rw.count = n;
+}
+
+/* The text of a raw-text node, or NULL when there is none. */
+static const char *svelte_raw_text_of(CBMExtractCtx *ctx, TSNode raw) {
+    return ts_node_is_null(raw) ? NULL : cbm_node_text(ctx->arena, raw, ctx->source);
+}
+
+static const char *svelte_raw_child_text(CBMExtractCtx *ctx, TSNode node) {
+    return svelte_raw_text_of(ctx, cbm_find_child_by_kind(node, "svelte_raw_text"));
+}
+
+/* The names a block statement binds for its whole body: `{#each ... as P}`,
+ * `{#await ... then P}` / `{:then P}` / `{:catch P}`, `{#snippet name(P)}`. */
+static void svelte_bind_statement(CBMExtractCtx *ctx, svelte_binders_t *sb, TSNode stmt,
+                                  const char *kind) {
+    uint32_t cc = ts_node_child_count(stmt);
+    for (uint32_t i = 0; i < cc; i++) {
+        TSNode c = ts_node_child(stmt, i);
+        const char *ck = ts_node_type(c);
+        if (strcmp(kind, "each_statement") == 0 && strcmp(ck, "each_start") == 0) {
+            const char *p =
+                svelte_raw_text_of(ctx, ts_node_child_by_field_name(c, TS_FIELD("parameter")));
+            if (p) {
+                svelte_bind_pattern(ctx, sb, p);
+            }
+        } else if (strcmp(kind, "snippet_statement") == 0 && strcmp(ck, "snippet_start") == 0) {
+            const char *p = svelte_raw_child_text(ctx, c);
+            if (p) {
+                svelte_bind_pattern(ctx, sb, p);
+            }
+        } else if (strcmp(kind, "await_statement") == 0) {
+            const char *p = NULL;
+            if (strcmp(ck, "await_start") == 0) {
+                /* `{#await promise then value}`: the pattern follows ` then `. */
+                const char *t = svelte_raw_child_text(ctx, c);
+                p = t ? strstr(t, " then ") : NULL;
+                p = p ? p + sizeof(" then ") - 1 : NULL;
+            } else if (strcmp(ck, "then_block") == 0 || strcmp(ck, "catch_block") == 0) {
+                TSNode start = cbm_find_child_by_kind(c, "then_start");
+                if (ts_node_is_null(start)) {
+                    start = cbm_find_child_by_kind(c, "catch_start");
+                }
+                p = ts_node_is_null(start) ? NULL : svelte_raw_child_text(ctx, start);
+            }
+            if (p) {
+                svelte_bind_pattern(ctx, sb, p);
+            }
+        }
+    }
+}
+
+/* One node of the walk: parse the markup expression it holds, open the scope it
+ * binds, and say whether its subtree is done (`*skip`). `depth` is the node's
+ * depth below the root. Deciding here, at the parent of the raw text, keeps the
+ * walk linear: no node asks for its parent. */
+static void svelte_visit(CBMExtractCtx *ctx, TSParser *parser, svelte_binders_t *sb, TSNode node,
+                         uint32_t depth, bool *skip) {
+    const char *kind = ts_node_type(node);
+    *skip = false;
+    if (strcmp(kind, "script_element") == 0 || strcmp(kind, "style_element") == 0) {
+        *skip = true; /* no markup */
+    } else if (strcmp(kind, "expression") == 0) {
+        TSNode raw = cbm_find_child_by_kind(node, "svelte_raw_text");
+        if (!ts_node_is_null(raw)) {
+            parse_markup_expression(ctx, parser, raw, sb);
+        }
+        *skip = true;
+    } else if (strcmp(kind, "if_start") == 0 || strcmp(kind, "else_if_start") == 0 ||
+               strcmp(kind, "each_start") == 0) {
+        /* The condition, or the collection an {#each} loops over. */
+        TSNode raw = strcmp(kind, "each_start") == 0
+                         ? ts_node_child_by_field_name(node, TS_FIELD("identifier"))
+                         : ts_node_child_by_field_name(node, TS_FIELD("condition"));
+        if (!ts_node_is_null(raw)) {
+            parse_markup_expression(ctx, parser, raw, sb);
+        }
+        *skip = true;
+    } else if (strcmp(kind, "each_statement") == 0 || strcmp(kind, "await_statement") == 0 ||
+               strcmp(kind, "snippet_statement") == 0) {
+        int mark = sb->names.count;
+        svelte_bind_statement(ctx, sb, node, kind);
+        if (sb->names.count != mark) {
+            svelte_push_mark(sb, depth, mark);
+        }
+    } else if (strcmp(kind, "const_tag") == 0 && depth > 0) {
+        /* `{@const name = ...}` binds for the rest of the enclosing block. */
+        const char *t = svelte_raw_child_text(ctx, node);
+        int mark = sb->names.count;
+        if (t) {
+            const char *eq = strchr(t, '=');
+            char *lhs = eq ? cbm_arena_strndup(ctx->arena, t, (size_t)(eq - t)) : NULL;
+            if (lhs) {
+                svelte_bind_pattern(ctx, sb, lhs);
+            }
+        }
+        if (sb->names.count != mark) {
+            svelte_push_mark(sb, depth - 1, mark);
+        }
+        *skip = true;
+    } else if (strcmp(kind, "attribute") == 0 && depth > PAIR_LEN) {
+        /* `let:item` and `let:item={alias}` bind for the element's children
+         * (the attribute sits in the start tag of the element). */
+        TSNode name = cbm_find_child_by_kind(node, "attribute_name");
+        const char *text =
+            ts_node_is_null(name) ? NULL : cbm_node_text(ctx->arena, name, ctx->source);
+        if (text && strncmp(text, "let:", sizeof("let:") - 1) == 0) {
+            int mark = sb->names.count;
+            TSNode raw = cbm_find_child_by_kind(node, "expression");
+            const char *alias = ts_node_is_null(raw) ? NULL : svelte_raw_child_text(ctx, raw);
+            svelte_bind_pattern(ctx, sb, alias ? alias : text + sizeof("let:") - 1);
+            svelte_push_mark(sb, depth - PAIR_LEN, mark);
+            *skip = true;
+        }
+    }
+}
+
+/* Svelte calls from its markup (#3125): the host grammar keeps each expression
+ * as svelte_raw_text, so they are re-parsed one by one, like a <script> body. */
+static void parse_svelte_markup_expressions(CBMExtractCtx *ctx) {
+    const TSLanguage *language = cbm_ts_language(CBM_LANG_TYPESCRIPT);
+    if (!language || ctx->source_len < 0) {
+        return;
+    }
+    TSParser *parser = ts_parser_new();
+    if (!parser) {
+        return;
+    }
+    svelte_binders_t sb = {.declared = svelte_component_names(ctx)};
+    if (ts_parser_set_language(parser, language)) {
+        TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+        uint32_t depth = 0;
+        bool done = false;
+        while (!done) {
+            bool skip = false;
+            svelte_visit(ctx, parser, &sb, ts_tree_cursor_current_node(&cursor), depth, &skip);
+            if (!skip && ts_tree_cursor_goto_first_child(&cursor)) {
+                depth++;
+                continue;
+            }
+            for (;;) {
+                svelte_pop_scopes(&sb, depth);
+                if (ts_tree_cursor_goto_next_sibling(&cursor)) {
+                    break;
+                }
+                if (!ts_tree_cursor_goto_parent(&cursor)) {
+                    done = true;
+                    break;
+                }
+                depth--;
+            }
+        }
+        ts_tree_cursor_delete(&cursor);
+    }
+    cbm_free(CBM_MEM_CLASS_EXTRACT, (void *)sb.names.names);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, sb.marks);
+    if (sb.declared) {
+        cbm_ht_free(sb.declared);
+    }
+    ts_parser_delete(parser);
+}
+
 static void parse_embedded_imports(CBMExtractCtx *ctx) {
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec || !spec->embedded_imports) {
         return;
     }
     for (const CBMEmbeddedLangSpec *e = spec->embedded_imports; e->script_node_type != NULL; e++) {
-        enum { MAX_EMBEDDED_BLOCKS = 16 };
-        CBMEmbeddedBlock hits[MAX_EMBEDDED_BLOCKS];
-        int hit_count = 0;
-        embedded_collect_content_nodes(ctx->root, e, hits, &hit_count, MAX_EMBEDDED_BLOCKS);
-        for (int i = 0; i < hit_count; i++) {
-            CBMLanguage embedded_language = e->embedded_language;
-            if (markup_script_host(ctx->language) &&
-                !script_embedded_language(ctx, hits[i].script, &embedded_language)) {
-                continue;
-            }
-            parse_one_embedded_block(ctx, &hits[i], embedded_language);
+        parse_embedded_blocks(ctx, e);
+    }
+    if (ctx->language == CBM_LANG_SVELTE) {
+        parse_svelte_markup_expressions(ctx);
+    }
+}
+
+// Scala chains braceless clauses: `package a` followed by `package b` puts the
+// file's symbols in a.b. Append every directly following braceless
+// package_clause to the namespace already recorded from the first one. A
+// braced clause (`package b { ... }`) scopes only its body and is left alone.
+static void join_chained_scala_packages(CBMExtractCtx *ctx, TSTreeCursor *cursor) {
+    while (ts_tree_cursor_goto_next_sibling(cursor)) {
+        TSNode next = ts_tree_cursor_current_node(cursor);
+        const char *next_kind = ts_node_type(next);
+        if (strcmp(next_kind, "comment") == 0 || strcmp(next_kind, "block_comment") == 0) {
+            continue;
         }
+        if (strcmp(next_kind, "package_clause") != 0) {
+            return;
+        }
+        TSNode body = next;
+        if (find_first_descendant_of(next, "template_body", &body)) {
+            return;
+        }
+        TSNode name_node = next;
+        if (!find_first_descendant_of(next, "package_identifier", &name_node)) {
+            return;
+        }
+        char *segment = cbm_node_text(ctx->arena, name_node, ctx->source);
+        if (!segment || !segment[0]) {
+            return;
+        }
+        ctx->result->namespace_name =
+            cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->result->namespace_name, segment);
     }
 }
 
@@ -2986,7 +5315,9 @@ static void capture_namespace_decl(CBMExtractCtx *ctx) {
                                      "file_scoped_namespace_declaration", // C# 10
                                      "package_declaration",               // Java / Kotlin
                                      "package_header",                    // Kotlin
+                                     "package_clause",                    // Scala
                                      "namespace_definition",              // PHP
+                                     "groovy_package",                    // Groovy
                                      NULL};
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     if (!ts_tree_cursor_goto_first_child(&cursor)) {
@@ -3002,8 +5333,10 @@ static void capture_namespace_decl(CBMExtractCtx *ctx) {
         // The namespace name is the first qualified_name / scoped_identifier /
         // namespace_name / identifier descendant.
         static const char *name_kinds[] = {"qualified_name",
+                                           "package_identifier",
                                            "scoped_identifier",
                                            "namespace_name",
+                                           "dotted_identifier",
                                            "identifier",
                                            "dotted_name",
                                            "name",
@@ -3019,9 +5352,43 @@ static void capture_namespace_decl(CBMExtractCtx *ctx) {
             }
         }
         if (ctx->result->namespace_name) {
+            if (strcmp(kind, "package_clause") == 0) {
+                join_chained_scala_packages(ctx, &cursor);
+            }
             break;
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    ts_tree_cursor_delete(&cursor);
+}
+
+// The Java package of a .proto: `option java_package = "a.b";`, else its own
+// `package a.b;`. The classes generated from its messages stand in it, so
+// `import a.b.Order` is resolved to the file that has the message Order.
+static void capture_java_package(CBMExtractCtx *ctx) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    for (bool option = false; more && !option; more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        bool package = strcmp(kind, "package") == 0;
+        if (!package && strcmp(kind, "option") != 0) {
+            continue;
+        }
+        const char *text = cbm_node_text(ctx->arena, node, ctx->source);
+        const char *name = text ? strstr(text, package ? "package" : "java_package") : NULL;
+        name = name && !package ? strpbrk(name, "\"'") : name;
+        if (!name) {
+            continue;
+        }
+        option = !package;
+        name += package ? strlen("package") : 1;
+        name += strspn(name, " \t\r\n");
+        size_t len =
+            strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.");
+        if (len > 0) {
+            ctx->result->namespace_name = cbm_arena_strndup(ctx->arena, name, len);
+        }
+    }
     ts_tree_cursor_delete(&cursor);
 }
 
@@ -3610,11 +5977,8 @@ static void parse_css_imports(CBMExtractCtx *ctx) {
 }
 
 // --- HTML imports ---
-// `<script src="app.js">` and `<link href="style.css">` reference sibling
-// files. tree-sitter-html exposes these as `start_tag` -> `attribute`
-// (attribute_name src/href) -> quoted_attribute_value -> attribute_value. DFS
-// for start_tags and emit one import per src/href value. (Embedded <script>
-// bodies are still handled separately by parse_embedded_imports.)
+// Mark src/href values (e.g. <script src="app.js"> and <link href="style.css">)
+// as HTML URLs. Imports in inline scripts come from parse_embedded_imports.
 static void html_extract_tag_src(CBMExtractCtx *ctx, TSNode tag) {
     CBMArena *a = ctx->arena;
     uint32_t nc = ts_node_named_child_count(tag);
@@ -3634,7 +5998,11 @@ static void html_extract_tag_src(CBMExtractCtx *ctx, TSNode tag) {
             path = cbm_node_text(a, val, ctx->source);
         }
         if (path && path[0]) {
-            CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
+            CBMImport imp = {
+                .local_name = path_last(a, path),
+                .module_path = path,
+                .kind = CBM_IMPORT_KIND_HTML_URL,
+            };
             cbm_imports_push(&ctx->result->imports, a, imp);
         }
     }
@@ -4334,9 +6702,15 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
     switch (ctx->language) {
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
+    case CBM_LANG_SCALA:
     case CBM_LANG_CSHARP:
+    case CBM_LANG_VISUALBASIC:
     case CBM_LANG_PHP:
+    case CBM_LANG_GROOVY:
         capture_namespace_decl(ctx);
+        break;
+    case CBM_LANG_PROTOBUF:
+        capture_java_package(ctx);
         break;
     default:
         break;
@@ -4361,10 +6735,13 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
         parse_kotlin_imports(ctx);
         break;
     case CBM_LANG_SCALA:
-        parse_generic_imports(ctx, "import_declaration");
+        parse_scala_imports(ctx);
         break;
     case CBM_LANG_CSHARP:
         parse_csharp_imports(ctx);
+        break;
+    case CBM_LANG_VISUALBASIC:
+        parse_visual_basic_imports(ctx);
         break;
     case CBM_LANG_RUST:
         parse_rust_imports(ctx);
@@ -4434,6 +6811,9 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
         break;
     case CBM_LANG_MAGMA:
         parse_generic_imports(ctx, "load_statement");
+        break;
+    case CBM_LANG_VB6: // `Implements IFoo` is the only cross-module reference syntax
+        parse_generic_imports(ctx, "implements_statement");
         break;
     case CBM_LANG_WOLFRAM:
         parse_wolfram_imports(ctx);
@@ -4551,10 +6931,13 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
     case CBM_LANG_SVELTE:
     case CBM_LANG_VUE:
     case CBM_LANG_ASTRO:
+        parse_embedded_imports(ctx);
+        break;
     /* Tag-dialect CFML: <cfscript> bodies are opaque cf_script_content to the
      * cfml grammar; the embedded spec re-parses them as CFSCRIPT (#1412). */
     case CBM_LANG_CFML:
         parse_embedded_imports(ctx);
+        parse_cfml_imports(ctx);
         break;
     default:
         // Grammar-only languages with no dedicated parser: consume the
