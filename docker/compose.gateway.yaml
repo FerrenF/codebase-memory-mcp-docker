@@ -5,6 +5,11 @@
 #
 # Set GATEWAY_NETWORK in docker/.env (`docker network ls` lists the names).
 
+
+##
+## Merged into main compose.
+##
+
 services:
   cbm:
     networks:

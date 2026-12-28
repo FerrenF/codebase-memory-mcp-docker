@@ -40,27 +40,22 @@ daemon_pid() {
 DAEMON_PID=""
 FWD_PID=""
 HTTP_PID=""
-
-# One long-lived stdio session, shared by every HTTP client. Its working
-# directory is only the session root; tools take explicit repo_path/project.
 MCP_PROXY=/opt/mcp-proxy/bin/mcp-proxy
-start_http() {
-    [ -n "${CBM_HTTP_PORT:-}" ] || return 0
-    # A missing bridge is a stale image, not a transient fault: say so once
-    # and keep the rest of the container running instead of a restart loop.
+
+start_http() {    
+   
     if ! "$MCP_PROXY" --version >/dev/null 2>&1; then
-        log "CBM_HTTP_PORT is set but $MCP_PROXY does not run: rebuild the image"
-        CBM_HTTP_PORT=""
+        log "$MCP_PROXY does not run: rebuild the image"
         return 0
     fi
     if [ ! -d "${CBM_HTTP_CWD:-/}" ]; then
         log "CBM_HTTP_CWD=${CBM_HTTP_CWD} is not a directory in the container; using /"
         CBM_HTTP_CWD=/
     fi
-    "$MCP_PROXY" --host 0.0.0.0 --port "$CBM_HTTP_PORT" \
+    "$MCP_PROXY" --host 0.0.0.0 --port 8811 \
         --cwd "${CBM_HTTP_CWD:-/}" --pass-environment -- "$BIN" &
     HTTP_PID=$!
-    log "MCP over HTTP on :$CBM_HTTP_PORT (/mcp streamable, /sse), session root ${CBM_HTTP_CWD:-/}"
+    log "MCP over HTTP on 8811, session root ${CBM_HTTP_CWD:-/}"
 }
 
 shutdown() {
