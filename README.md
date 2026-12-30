@@ -1,6 +1,6 @@
 # codebase-memory-mcp: local code intelligence for AI agents via MCP
 
-[![Original Repository](https://img.shields.io/github/v/release/DeusData/codebase-memory-mcp?style=flat&color=blue)](https://github.com/DeusData/codebase-memory-mcp)
+[Original Repository](https://github.com/DeusData/codebase-memory-mcp)
 
 Please see the above for full documentation.
 
