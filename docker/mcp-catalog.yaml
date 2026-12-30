@@ -18,4 +18,4 @@ registry:
     type: remote
     remote:
       transport_type: streamable-http
-      url: http://localhost:8811/mcp
+      url: http://localhost:8816/mcp

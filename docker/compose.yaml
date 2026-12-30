@@ -1,13 +1,15 @@
-# codebase-memory-mcp as a container. All settings live in docker/.env; no other file needs editing.
+# codebase-memory-mcp compose setup
+# All settings are in docker/.env
 #
 #   cp docker/.env.example docker/.env      # then edit it
 #   docker compose -f docker/compose.yaml up -d --build
 #
-# Attaching to an MCP gateway's Docker network as well: add -f docker/compose.gateway.yaml.
-#
-# What runs:
-#   cbm       CBM daemon + CBM Lens on 127.0.0.1:${CBM_UI_PORT}, MCP over HTTP on :${CBM_HTTP_PORT}/mcp (and /sse).
+
+# Services:
+#   cbm       CBM daemon + CBM Lens on 127.0.0.1:${CBM_UI_PORT},
+#             MCP over HTTP on ${CBM_HTTP_BIND:-127.0.0.1}:${CBM_HTTP_PORT}/mcp (and /sse).
 #             Stdio MCP clients on the host use ../cbm-mcp (a `docker exec` wrapper) instead.
+
 #   ui-proxy  CBM Lens over HTTPS on ${PROXY_PORT} for the names/IPs in PROXY_HOSTS. Self-signed cert lands in docker/certs/.
 
 name: codebase-memory-mcp
@@ -31,7 +33,7 @@ services:
 
     environment:
       CBM_UI_PORT: ${CBM_UI_PORT:-9749}
-      CBM_HTTP_CWD: ${CBM_WORKSPACE}
+      CBM_HTTP_CWD: ${CBM_WORKSPACE}  # The working directory for the HTTP server inside the container. It should contain all of the repositories you want to index.
       # Other CBM_* tuning (CBM_MEM_BUDGET_MB, CBM_WORKERS, CBM_LOG_LEVEL, ...) goes here too.
 
     volumes:
